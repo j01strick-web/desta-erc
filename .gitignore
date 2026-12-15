@@ -14,3 +14,6 @@ __pycache__/
 *.py[cod]
 .venv/
 .DS_Store
+
+ci-artifacts/
+cold-bench.txt

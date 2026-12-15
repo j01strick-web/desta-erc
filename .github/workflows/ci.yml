@@ -50,6 +50,11 @@ jobs:
           set -o pipefail
           forge test --match-test test_WorkedCase_ColdChainExcursionCulling_N4 -vvv | tee worked-vector.txt
 
+      - name: Run isolated cold-storage per-mode L1 benchmarks
+        run: |
+          set -o pipefail
+          forge test --match-contract DESTABench -vv | tee cold-bench.txt
+
       - name: Generate deterministic gas snapshot
         run: forge snapshot --snap .gas-snapshot
 
@@ -57,8 +62,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: desta-evm-gas-and-vectors
+          include-hidden-files: true
           path: |
             gas-report.txt
+            cold-bench.txt
             worked-vector.txt
             .gas-snapshot
 
