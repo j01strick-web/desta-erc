@@ -1,0 +1,16 @@
+# Foundry build & cache artifacts
+out/
+cache/
+broadcast/
+lib/
+
+# Gas & CI output artifacts
+gas-report.txt
+worked-vector.txt
+sim-report.json
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store

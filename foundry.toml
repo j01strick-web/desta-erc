@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: CC0-1.0
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["lib"]
+
+# Fusaka / EIP-7951 (0x100 P256VERIFY) target
+solc = "0.8.31"
+evm_version = "osaka"
+via_ir = true
+optimizer = true
+optimizer_runs = 10000
+
+# Deterministic gas reporting & fuzzing
+gas_reports = ["DESTA", "DESTAEASResolver"]
+fuzz = { runs = 1000, seed = "0x4445535441" } # "DESTA" in ASCII
+invariant = { runs = 256, depth = 32 }
+
+# Strict compiler hygiene
+deny_warnings = false

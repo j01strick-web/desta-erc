@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: CC0-1.0
+name: DESTA Conformance & Gas CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FOUNDRY_PROFILE: default
+
+jobs:
+  foundry-evm-suite:
+    name: Foundry Fusaka (EIP-7951) Suite & Gas Report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Ensure forge-std is present
+        run: |
+          if [ ! -f "lib/forge-std/src/Test.sol" ]; then
+            mkdir -p lib
+            git clone --depth 1 https://github.com/foundry-rs/forge-std.git lib/forge-std
+          fi
+
+      - name: Install Foundry toolchain
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: nightly
+
+      - name: Verify compiler & EVM configuration
+        run: |
+          forge --version
+          forge build --sizes
+
+      - name: Run conformance, A1-A4 adversarial & fuzz tests with gas report
+        run: |
+          set -o pipefail
+          forge test -vv --gas-report | tee gas-report.txt
+
+      - name: Extract worked cold-chain N=4 test vector
+        run: |
+          set -o pipefail
+          forge test --match-test test_WorkedCase_ColdChainExcursionCulling_N4 -vvv | tee worked-vector.txt
+
+      - name: Generate deterministic gas snapshot
+        run: forge snapshot --snap .gas-snapshot
+
+      - name: Upload EVM gas & test vector artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desta-evm-gas-and-vectors
+          path: |
+            gas-report.txt
+            worked-vector.txt
+            .gas-snapshot
+
+  channel-simulation:
+    name: Deterministic 30k-Epoch Gilbert-Elliott Benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install NumPy
+        run: python -m pip install --upgrade pip numpy
+
+      - name: Run deterministic simulator & verify invariants
+        run: |
+          python3 scripts/bench_sim.py > sim-report.json
+          cat sim-report.json
+          python3 - << 'EOF'
+          import json
+          with open("sim-report.json") as f:
+              rep = json.load(f)
+          regimes = rep["regimes"]
+          assert sum(r["epochs"] for r in regimes) == 30000
+          assert sum(r["a1_culling_detected"] for r in regimes) == 1500
+          assert sum(r["a4_false_slashes"] for r in regimes) == 0
+          print("CI assertion passed: 30,000 epochs, 1500/1500 A1 detections, 0 false slashes.")
+          EOF
+
+      - name: Upload simulation JSON report
+        uses: actions/upload-artifact@v4
+        with:
+          name: desta-gilbert-elliott-report
+          path: sim-report.json
