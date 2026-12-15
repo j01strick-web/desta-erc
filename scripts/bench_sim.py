@@ -787,8 +787,9 @@ def da_tier_costs(
     base_cid_gas: float = 50_580.0,
     base_blob_exec_gas: float = 50_407.0,
 ) -> Dict[int, Dict[str, float]]:
-    base_nz = 341.0
-    base_z  = 175.0
+    # Exact measured test_Bench_03 calldata split (516 B total -> EIP-7623 floor 34,230)
+    base_nz = 269.0
+    base_z  = 247.0
 
     out: Dict[int, Dict[str, float]] = {}
     for l_bytes in payload_bytes:
