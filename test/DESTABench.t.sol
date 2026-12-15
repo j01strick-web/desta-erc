@@ -2,6 +2,7 @@
 pragma solidity ^0.8.31;
 
 import {Test, console2} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {IDESTA} from "../src/interfaces/IDESTA.sol";
 import {DESTA} from "../src/DESTA.sol";
 import {DESTAEASResolver, Attestation} from "../src/adapters/DESTAEASResolver.sol";
@@ -67,6 +68,38 @@ contract BenchmarkEASRegistry {
         require(ok, "resolver rejected");
 
         emit Attested(recipient, msg.sender, uid, schemaUID);
+    }
+}
+
+/// @notice Measures pure internal STATICCALL gas of Merkle verifiers inside a composable contract frame.
+contract InternalProofMeter {
+    function measureSample(
+        IDESTA desta,
+        bytes32 root,
+        uint64 epoch,
+        uint16 slotIdx,
+        bytes16 salt,
+        bytes32 sampleHash,
+        bytes32[] calldata proof
+    ) external view returns (uint256 internalGas) {
+        uint256 g0 = gasleft();
+        bool ok = desta.verifySampleInclusion(root, epoch, slotIdx, salt, sampleHash, proof);
+        internalGas = g0 - gasleft();
+        require(ok, "sample proof failed");
+    }
+
+    function measureGap(
+        IDESTA desta,
+        bytes32 root,
+        uint64 epoch,
+        uint16 slotIdx,
+        uint8 reasonCode,
+        bytes32[] calldata proof
+    ) external view returns (uint256 internalGas) {
+        uint256 g0 = gasleft();
+        bool ok = desta.verifyGapSentinel(root, epoch, slotIdx, reasonCode, proof);
+        internalGas = g0 - gasleft();
+        require(ok, "gap proof failed");
     }
 }
 
@@ -375,15 +408,29 @@ contract DESTABench is Test {
             }
         }
 
+        InternalProofMeter meter = new InternalProofMeter();
+        uint256 intSample = meter.measureSample(desta, curSample, 1, 42, salt, sh, proof);
+        uint256 intGap    = meter.measureGap(desta, curGap, 1, 42, 0x01, proof);
+        console2.log(
+            string.concat(
+                "verifySampleInclusion_internal_STATICCALL (d=11) | internal_gas=", vm.toString(intSample)
+            )
+        );
+        console2.log(
+            string.concat(
+                "verifyGapSentinel_internal_STATICCALL (d=11) | internal_gas=", vm.toString(intGap)
+            )
+        );
+
         bytes memory cdSample = abi.encodeCall(
             DESTA.verifySampleInclusion, (curSample, 1, 42, salt, sh, proof)
         );
-        _measureAndLog("verifySampleInclusion (d=11)", address(desta), cdSample, 0);
+        _measureAndLog("verifySampleInclusion (d=11, standalone L1 tx)", address(desta), cdSample, 0);
 
         bytes memory cdGap = abi.encodeCall(
             DESTA.verifyGapSentinel, (curGap, 1, 42, 0x01, proof)
         );
-        _measureAndLog("verifyGapSentinel (d=11)", address(desta), cdGap, 0);
+        _measureAndLog("verifyGapSentinel (d=11, standalone L1 tx)", address(desta), cdGap, 0);
     }
 
     function test_Bench_15_EASResolver_Mode01_ResolverOnly() public {
@@ -437,15 +484,12 @@ contract DESTABench is Test {
         bytes memory cd,
         uint256 totalSamples
     ) internal {
-        uint256 codeSz = target.code.length;
-        codeSz;
-
-        uint256 g0 = gasleft();
+        // Under `isolate = true` in foundry.toml, `target.call(cd)` runs as a standalone
+        // top-level L1 transaction with cold EIP-2929 storage, 21,000 base gas, and EIP-7623
+        // calldata-floor metering. `vm.lastCallGas().gasTotalUsed` reports that exact L1 tx gas.
         (bool ok, ) = target.call(cd);
-        uint256 rawDelta = g0 - gasleft();
+        Vm.Gas memory g = vm.lastCallGas();
         require(ok, "benchmark call reverted");
-
-        uint256 execGas = rawDelta > 100 ? rawDelta - 100 : rawDelta;
 
         uint256 zeroBytes;
         uint256 nzBytes;
@@ -454,9 +498,10 @@ contract DESTABench is Test {
             else ++nzBytes;
         }
 
-        uint256 stdTxGas  = 21_000 + (4 * zeroBytes + 16 * nzBytes) + execGas;
-        uint256 floor7623 = 21_000 + 10 * (zeroBytes + 4 * nzBytes);
-        uint256 l1TxGas   = stdTxGas >= floor7623 ? stdTxGas : floor7623;
+        uint256 intrinsic2028 = 21_000 + (4 * zeroBytes + 16 * nzBytes);
+        uint256 floor7623     = 21_000 + 10 * (zeroBytes + 4 * nzBytes);
+        uint256 l1TxGas       = uint256(g.gasTotalUsed);
+        uint256 execPart      = l1TxGas > intrinsic2028 ? l1TxGas - intrinsic2028 : 0;
 
         if (totalSamples > 0) {
             uint256 perSampleX100 = (l1TxGas * 100) / totalSamples;
@@ -464,7 +509,7 @@ contract DESTABench is Test {
                 string.concat(
                     label,
                     " | L1_tx_gas=", vm.toString(l1TxGas),
-                    " | exec=", vm.toString(execGas),
+                    " | exec=", vm.toString(execPart),
                     " | calldata_B=", vm.toString(cd.length),
                     " | floor7623=", vm.toString(floor7623),
                     " | gas_per_sample_x100=", vm.toString(perSampleX100)
@@ -475,7 +520,7 @@ contract DESTABench is Test {
                 string.concat(
                     label,
                     " | L1_tx_gas=", vm.toString(l1TxGas),
-                    " | exec=", vm.toString(execGas),
+                    " | exec=", vm.toString(execPart),
                     " | calldata_B=", vm.toString(cd.length),
                     " | floor7623=", vm.toString(floor7623)
                 )

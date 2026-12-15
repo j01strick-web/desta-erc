@@ -306,20 +306,23 @@ contract DESTATest is Test {
         IDESTA.EpochAttestation memory skipAtt = _buildAtt(
             devId, 2, h0, keccak256("r"), keccak256("b"), 0, 0, 0x00, bytes32(0)
         );
+        bytes memory skipSig = _signP256(PK_R1, _attDigest(skipAtt), false);
         vm.expectRevert(abi.encodeWithSelector(IDESTA.InvalidEpochSequence.selector, uint64(1), uint64(2)));
-        desta.anchorEpoch(skipAtt, h0, _signP256(PK_R1, _attDigest(skipAtt), false), "");
+        desta.anchorEpoch(skipAtt, h0, skipSig, "");
 
         IDESTA.EpochAttestation memory badGap = _buildAtt(
             devId, 1, h0, keccak256("r"), keccak256("b"), 17, 0, 0x00, bytes32(0)
         );
+        bytes memory badGapSig = _signP256(PK_R1, _attDigest(badGap), false);
         vm.expectRevert(abi.encodeWithSelector(IDESTA.InvalidGapCount.selector, uint32(17), uint32(16)));
-        desta.anchorEpoch(badGap, h0, _signP256(PK_R1, _attDigest(badGap), false), "");
+        desta.anchorEpoch(badGap, h0, badGapSig, "");
 
         IDESTA.EpochAttestation memory badExcur = _buildAtt(
             devId, 1, h0, keccak256("r"), keccak256("b"), 10, 7, 0x00, bytes32(0)
         );
+        bytes memory badExcurSig = _signP256(PK_R1, _attDigest(badExcur), false);
         vm.expectRevert(abi.encodeWithSelector(IDESTA.InvalidExcursionCount.selector, uint32(7), uint32(6)));
-        desta.anchorEpoch(badExcur, h0, _signP256(PK_R1, _attDigest(badExcur), false), "");
+        desta.anchorEpoch(badExcur, h0, badExcurSig, "");
 
         IDESTA.EpochAttestation memory valid1 = _buildAtt(
             devId, 1, h0, keccak256("r1"), keccak256("b1"), 2, 1, 0x00, bytes32(0)
