@@ -110,7 +110,7 @@ def simulate_regime(cfg: RegimeConfig, seed_offset: int) -> RegimeSummary:
 
 def da_tier_costs(payload_bytes: List[int]) -> Dict[int, Dict[str, float]]:
     """Compute Mode 0x01 (EIP-7623 floor) vs. Mode 0x03 (EIP-4844 blob) L1 gas equivalents."""
-    base_r1_gas = 48_420.0
+    base_r1_gas = 49_958.0  # Live measured Fusaka cold-storage anchorEpoch (Mode 0x02)
     blob_gas_per_blob = 131_072.0
     usable_blob_bytes = 126_976.0  # 4096 * 31B BLS field elements
 

@@ -757,32 +757,39 @@ contract DESTA is IDESTA {
         }
     }
 
+    /// @dev Branchless 256-bit SWAR parallel popcount across MSB-first bitmask (exact for 0..256 bits/word)
     function _popcountBitmask(bytes calldata bitmask, uint32 windowSize)
         internal
         pure
         returns (uint32 count)
     {
-        if (windowSize < 8) {
-            uint8 b = uint8(bitmask[0]) >> (8 - windowSize);
-            while (b != 0) {
-                b &= b - 1;
-                unchecked {
-                    ++count;
-                }
+        assembly ("memory-safe") {
+            let m1  := 0x5555555555555555555555555555555555555555555555555555555555555555
+            let m2  := 0x3333333333333333333333333333333333333333333333333333333333333333
+            let m4  := 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
+            let m8  := 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff
+            let h16 := 0x0001000100010001000100010001000100010001000100010001000100010001
+
+            let base := bitmask.offset
+            switch lt(windowSize, 256)
+            case 1 {
+                let x := shr(sub(256, windowSize), calldataload(base))
+                x := sub(x, and(shr(1, x), m1))
+                x := add(and(x, m2), and(shr(2, x), m2))
+                x := and(add(x, shr(4, x)), m4)
+                x := and(add(x, shr(8, x)), m8)
+                count := shr(240, mul(x, h16))
             }
-            return count;
-        }
-        uint256 len = bitmask.length;
-        for (uint256 i = 0; i < len; ) {
-            uint8 b = uint8(bitmask[i]);
-            while (b != 0) {
-                b &= b - 1;
-                unchecked {
-                    ++count;
+            default {
+                let end := add(base, bitmask.length)
+                for { let ptr := base } lt(ptr, end) { ptr := add(ptr, 32) } {
+                    let x := calldataload(ptr)
+                    x := sub(x, and(shr(1, x), m1))
+                    x := add(and(x, m2), and(shr(2, x), m2))
+                    x := and(add(x, shr(4, x)), m4)
+                    x := and(add(x, shr(8, x)), m8)
+                    count := add(count, shr(240, mul(x, h16)))
                 }
-            }
-            unchecked {
-                ++i;
             }
         }
     }

@@ -554,6 +554,39 @@ contract DESTATest is Test {
         assertEq(desta.getDeviceState(devTag).cfg & 0x08, 0x08);
     }
 
+
+    function test_A4_BitmaskFraud_SWAR_AllOnesAndWindowSizes() public {
+        // Verify branchless 256-bit SWAR popcount across sub-word (d=3,7) & multi-word (d=8,11)
+        // including the all-0xFF (256 bits/word) overflow boundary.
+        uint8[4] memory dims = [uint8(3), uint8(7), uint8(8), uint8(11)];
+        for (uint256 k = 0; k < dims.length; k++) {
+            uint8 d = dims[k];
+            uint32 n = uint32(1) << d;
+            uint256 byteLen = n >> 3;
+
+            bytes memory allOnes = new bytes(byteLen);
+            for (uint256 i = 0; i < byteLen; i++) allOnes[i] = 0xff;
+
+            bytes32 devHonest = _registerR1(PK_R1, d, false, keccak256(abi.encode("SWAR-H", d)));
+            IDESTA.EpochAttestation memory honestAtt = _buildAtt(
+                devHonest, 1, _genesisHead(devHonest), keccak256("R"), keccak256(allOnes), 0, 0x00, bytes32(0)
+            );
+            bytes memory honestSig = _signP256(PK_R1, _attDigest(honestAtt), false);
+
+            // Honest 0-gap all-1s bitmask MUST NOT slash
+            vm.expectRevert(IDESTA.FraudProofInvalid.selector);
+            desta.challengeBitmaskFraud(honestAtt, honestSig, allOnes, 0, "", new bytes32[](0));
+
+            // Fraudulent 1-gap claim on all-1s bitmask MUST slash with fraudType = 0x02
+            IDESTA.EpochAttestation memory fraudAtt = _buildAtt(
+                devHonest, 1, _genesisHead(devHonest), keccak256("R"), keccak256(allOnes), 1, 0x00, bytes32(0)
+            );
+            bytes memory fraudSig = _signP256(PK_R1, _attDigest(fraudAtt), false);
+            desta.challengeBitmaskFraud(fraudAtt, fraudSig, allOnes, 0, "", new bytes32[](0));
+            assertEq(desta.getDeviceState(devHonest).cfg & 0x08, 0x08, "SWAR fraud must slash");
+        }
+    }
+
     // =========================================================================
     // Group 6: Gap-Preserving Key Rotation, Post-Rotation Slashing & Revocation
     // =========================================================================

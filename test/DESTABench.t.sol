@@ -41,8 +41,9 @@ contract BenchERC1271Gateway {
 }
 
 /// @title DESTABench — Isolated Cold-Storage L1 Gas Benchmarks (Fusaka / EIP-7951 / EIP-7623)
-/// @notice Registers all devices in setUp() so every test_* begins with a cleared EIP-2929
-///         storage access list, reporting exact cold-storage execution + L1 total tx gas.
+/// @notice Registers all devices in setUp() so every test_* executes against cold EIP-2929 storage.
+///         Uses isolated external CALL metering directly from revm (exact L1 tx gas including 21,000
+///         base + EIP-2028/EIP-7623 calldata floor + cold storage, with zero manual double-counting).
 contract DESTABench is Test {
     uint256 internal constant K1_N =
         0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141;
@@ -87,7 +88,6 @@ contract DESTABench is Test {
 
     function setUp() public {
         desta = new DESTA();
-        // Set eas = address(this) so cold resolver benchmark calls succeed without vm.prank
         resolver = new DESTAEASResolver(desta, address(this), 9900);
         gateway = new BenchERC1271Gateway(vm.addr(PK_GW0), vm.addr(PK_GW1), vm.addr(PK_GW2));
 
@@ -114,7 +114,6 @@ contract DESTABench is Test {
         );
         h0Gw = _genesisHead(idGw);
 
-        // Pre-anchor Epoch 1 on idEasSla in setUp so Mode 0x02 SLA test starts 100% cold
         idEasSla = desta.registerDevice(0x02, 11, false, pkR1, bytes32("COLD-EAS-SLA"), admin);
         h0EasSla = _genesisHead(idEasSla);
         IDESTA.EpochAttestation memory ep1 = _buildAtt(
@@ -226,7 +225,7 @@ contract DESTABench is Test {
         bytes memory callData = abi.encodeCall(
             desta.challengeBitmaskFraud, (att, sig, bm, 0, bytes(""), new bytes32[](0))
         );
-        _logTx("challengeBitmaskFraud (popcount, N=2048)", address(desta), callData);
+        _logTx("challengeBitmaskFraud (SWAR popcount, N=2048)", address(desta), callData);
     }
 
     function test_Bench_12_RotateDeviceKey_DualSig_Secp256r1() public {
@@ -272,17 +271,27 @@ contract DESTABench is Test {
         bytes memory cdSample = abi.encodeCall(
             desta.verifySampleInclusion, (sampleRoot, epoch, slot, salt, sampleHash, proof)
         );
-        (uint256 exSample, , ) = _measureColdL1Tx(address(desta), cdSample);
+        uint256 sampleStatic = _measureStaticGas(address(desta), cdSample);
+        uint256 sampleL1 = _measureIsolatedL1TxGas(address(desta), cdSample);
         console2.log(
-            string.concat("BENCH | verifySampleInclusion (d=11, pure) | exec=", vm.toString(exSample))
+            string.concat(
+                "BENCH | verifySampleInclusion (d=11) | internal_exec=", vm.toString(sampleStatic),
+                " | standalone_L1_tx=", vm.toString(sampleL1),
+                " | cdBytes=", vm.toString(cdSample.length)
+            )
         );
 
         bytes memory cdGap = abi.encodeCall(
             desta.verifyGapSentinel, (gapRoot, epoch, slot, uint8(0x01), proof)
         );
-        (uint256 exGap, , ) = _measureColdL1Tx(address(desta), cdGap);
+        uint256 gapStatic = _measureStaticGas(address(desta), cdGap);
+        uint256 gapL1 = _measureIsolatedL1TxGas(address(desta), cdGap);
         console2.log(
-            string.concat("BENCH | verifyGapSentinel (d=11, pure)     | exec=", vm.toString(exGap))
+            string.concat(
+                "BENCH | verifyGapSentinel (d=11)     | internal_exec=", vm.toString(gapStatic),
+                " | standalone_L1_tx=", vm.toString(gapL1),
+                " | cdBytes=", vm.toString(cdGap.length)
+            )
         );
     }
 
@@ -339,38 +348,44 @@ contract DESTABench is Test {
         }
 
         bytes memory callData = abi.encodeCall(desta.anchorEpochBatch, (atts, initHead, sigs, daAuxs));
-        (uint256 execGas, uint256 l1TotalGas, uint256 cdLen) = _measureColdL1Tx(address(desta), callData);
+        uint256 l1Gas = _measureIsolatedL1TxGas(address(desta), callData);
+        (uint256 eip2028, ) = _intrinsicGas(callData);
+        uint256 intrinsic = 21_000 + eip2028;
+        uint256 execPart = l1Gas > intrinsic ? l1Gas - intrinsic : 0;
+
         console2.log(
             string.concat(
                 "BENCH | ", label,
-                " | L1_total=", vm.toString(l1TotalGas),
-                " | per_ep=", vm.toString(l1TotalGas / m),
-                " | exec=", vm.toString(execGas),
-                " | cdBytes=", vm.toString(cdLen)
+                " | L1_tx_gas=", vm.toString(l1Gas),
+                " | per_ep=", vm.toString(l1Gas / m),
+                " | exec_part=", vm.toString(execPart),
+                " | cdBytes=", vm.toString(callData.length)
             )
         );
     }
 
     function _logTx(string memory label, address target, bytes memory callData) internal {
-        (uint256 execGas, uint256 l1TotalGas, uint256 cdLen) = _measureColdL1Tx(target, callData);
+        uint256 l1Gas = _measureIsolatedL1TxGas(target, callData);
+        (uint256 eip2028, ) = _intrinsicGas(callData);
+        uint256 intrinsic = 21_000 + eip2028;
+        uint256 execPart = l1Gas > intrinsic ? l1Gas - intrinsic : 0;
+
         console2.log(
             string.concat(
                 "BENCH | ", label,
-                " | L1_total=", vm.toString(l1TotalGas),
-                " | exec=", vm.toString(execGas),
-                " | cdBytes=", vm.toString(cdLen)
+                " | L1_tx_gas=", vm.toString(l1Gas),
+                " | exec_part=", vm.toString(execPart),
+                " | cdBytes=", vm.toString(callData.length)
             )
         );
     }
 
-    function _measureColdL1Tx(address target, bytes memory callData)
+    /// @dev Measures exact revm isolated L1 transaction gas (21k + EIP-2028/7623 + cold EIP-2929 + exec).
+    function _measureIsolatedL1TxGas(address target, bytes memory callData)
         internal
-        returns (uint256 execGas, uint256 l1TotalGas, uint256 calldataBytes)
+        returns (uint256 l1TxGas)
     {
-        // Warm ONLY target address (matching EIP-2929 tx.to pre-warming);
-        // all storage slots of target remain 100% cold.
         require(target.code.length > 0, "no code");
-
         bool ok;
         uint256 gBefore;
         uint256 gAfter;
@@ -382,15 +397,30 @@ contract DESTABench is Test {
             gAfter := gas()
         }
         require(ok, "bench call reverted");
+        uint256 raw = gBefore - gAfter;
+        l1TxGas = raw > 114 ? raw - 114 : raw;
+    }
 
-        // Subtract warm CALL opcode cost (100 gas) + assembly wrapper ops (~14 gas)
+    /// @dev Measures pure/view internal STATICCALL execution gas without 21k/calldata overhead.
+    function _measureStaticGas(address target, bytes memory callData)
+        internal
+        view
+        returns (uint256 execGas)
+    {
+        require(target.code.length > 0, "no code");
+        bool ok;
+        uint256 gBefore;
+        uint256 gAfter;
+        assembly ("memory-safe") {
+            let ptr := add(callData, 0x20)
+            let len := mload(callData)
+            gBefore := gas()
+            ok := staticcall(gas(), target, ptr, len, 0, 0)
+            gAfter := gas()
+        }
+        require(ok, "static bench reverted");
         uint256 raw = gBefore - gAfter;
         execGas = raw > 114 ? raw - 114 : raw;
-
-        calldataBytes = callData.length;
-        (uint256 eip2028, uint256 eip7623Floor) = _intrinsicGas(callData);
-        uint256 standardTotal = 21_000 + eip2028 + execGas;
-        l1TotalGas = standardTotal > eip7623Floor ? standardTotal : eip7623Floor;
     }
 
     function _intrinsicGas(bytes memory data)
