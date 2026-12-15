@@ -3,163 +3,197 @@ pragma solidity ^0.8.31;
 
 import {IDESTA} from "../interfaces/IDESTA.sol";
 
-/// @title DESTAEASResolver — Stateful EAS Schema Resolver Bridge for IDESTA
-/// @notice Bridges hardware-rooted O(1) DESTA state into Ethereum Attestation Service schemas.
+/// @notice Canonical Ethereum Attestation Service (EAS) Attestation record layout.
+struct Attestation {
+    bytes32 uid;
+    bytes32 schema;
+    uint64  time;
+    uint64  expirationTime;
+    uint64  revocationTime;
+    bytes32 refUID;
+    address recipient;
+    address attester;
+    bool    revocable;
+    bytes   data;
+}
+
+/// @title DESTAEASResolver — Lineage-Safe Stateful EAS Schema Resolver for DESTA
+/// @notice Bridges `IDESTA` O(1) hardware telemetry commitments to Ethereum Attestation Service schemas.
 contract DESTAEASResolver {
-    // =========================================================================
-    // Minimal EAS Attestation ABI Struct (Zero-Dependency)
-    // =========================================================================
-
-    struct Attestation {
-        bytes32 uid;
-        bytes32 schema;
-        uint64  time;
-        uint64  expirationTime;
-        uint64  revocationTime;
-        bytes32 refUID;
-        address recipient;
-        address attester;
-        bool    revocable;
-        bytes   data;
-    }
-
     struct Checkpoint {
-        uint64 epoch;
-        uint64 gaps;
+        uint40 epoch;       // Last settled epoch index for this lineage root
+        uint48 gaps;        // Cumulative gaps at `epoch`
+        uint40 excursions;  // Cumulative SLA excursions at `epoch`
+        uint32 failedCount; // Number of non-compliant windows settled via `settleFailedWindow`
     }
 
-    // =========================================================================
-    // Constants, Immutables & Storage
-    // =========================================================================
-
-    uint8   public constant MODE_SYNC_ANCHOR = 0x01;
-    uint8   public constant MODE_SLA_CKPT    = 0x02;
-    uint32  internal constant FLAG_SLASHED   = 0x08;
-    uint256 internal constant BPS_DENOM      = 10_000;
-    uint256 internal constant MAX_ROT_HOPS   = 16;
+    uint32 internal constant FLAG_ACTIVE  = 0x02;
+    uint32 internal constant FLAG_SLASHED = 0x08;
 
     IDESTA  public immutable desta;
     address public immutable eas;
-    uint256 public immutable minAvailBps; // e.g., 9900 = 99.00%
+    uint256 public immutable minAvailBps;
+    uint40  public immutable maxWindowExcursions;
+    uint64  public immutable maxWindowEpochs;
 
-    /// @dev Packed 128-bit billing checkpoint per deviceId preventing window overlap or spoofing
-    mapping(bytes32 deviceId => Checkpoint ckpt) public lastCkpt;
-
-    // =========================================================================
-    // Errors & Events
-    // =========================================================================
+    mapping(bytes32 => Checkpoint) public lastCkpt;
 
     error OnlyEAS();
-    error InvalidThreshold(uint256 minAvailBps);
-    error ZeroAddress();
+    error InvalidConfig();
+    error NotPayable();
+    error DeviceNotActive(bytes32 deviceId);
+    error NoPendingEpochs(bytes32 rootId, uint40 currentEpoch);
+    error WindowCompliant(bytes32 rootId, uint40 fromEpoch, uint40 toEpoch);
 
     event SLACheckpointMinted(
+        bytes32 indexed rootId,
         bytes32 indexed deviceId,
-        uint64 fromEpoch,
-        uint64 toEpoch,
-        uint64 deltaGaps,
-        uint256 availBps
+        uint40 fromEpoch,
+        uint40 toEpoch,
+        uint48 windowGaps,
+        uint40 windowExcursions
     );
 
-    // =========================================================================
-    // Constructor
-    // =========================================================================
+    event SLAWindowFailed(
+        bytes32 indexed rootId,
+        bytes32 indexed deviceId,
+        uint40 fromEpoch,
+        uint40 toEpoch,
+        uint48 windowGaps,
+        uint40 windowExcursions
+    );
 
-    constructor(IDESTA _desta, address _eas, uint256 _minAvailBps) {
-        if (address(_desta) == address(0) || _eas == address(0)) revert ZeroAddress();
-        if (_minAvailBps == 0 || _minAvailBps > BPS_DENOM) revert InvalidThreshold(_minAvailBps);
-        desta = _desta;
-        eas = _eas;
-        minAvailBps = _minAvailBps;
+    constructor(
+        IDESTA _desta,
+        address _eas,
+        uint256 _minAvailBps,
+        uint40 _maxWindowExcursions,
+        uint64 _maxWindowEpochs
+    ) {
+        if (address(_desta) == address(0) || _eas == address(0) || _minAvailBps > 10_000) {
+            revert InvalidConfig();
+        }
+        desta               = _desta;
+        eas                 = _eas;
+        minAvailBps         = _minAvailBps;
+        maxWindowExcursions = _maxWindowExcursions;
+        maxWindowEpochs     = _maxWindowEpochs;
     }
-
-    // =========================================================================
-    // EAS Resolver Hooks
-    // =========================================================================
 
     function isPayable() external pure returns (bool) {
         return false;
     }
 
-    function onAttest(
-        Attestation calldata a,
-        uint256 /* value */
-    ) external returns (bool) {
+    function attest(Attestation calldata a) external payable returns (bool) {
+        if (msg.value != 0) revert NotPayable();
+        return onAttest(a, 0);
+    }
+
+    function revoke(Attestation calldata a) external payable returns (bool) {
+        if (msg.value != 0) revert NotPayable();
+        return onRevoke(a, 0);
+    }
+
+    function onAttest(Attestation calldata a, uint256 /*value*/) public returns (bool) {
         if (msg.sender != eas) revert OnlyEAS();
         if (a.data.length < 33) return false;
 
         uint8 mode = uint8(a.data[0]);
 
-        if (mode == MODE_SYNC_ANCHOR) {
+        if (mode == 0x01) {
             (
                 IDESTA.EpochAttestation memory att,
                 bytes32 prevHead,
                 bytes memory sig,
                 bytes memory daAux
             ) = abi.decode(a.data[1:], (IDESTA.EpochAttestation, bytes32, bytes, bytes));
-
             desta.anchorEpoch(att, prevHead, sig, daAux);
             return true;
         }
 
-        if (mode == MODE_SLA_CKPT) {
+        if (mode == 0x02) {
+            if (a.data.length != 33) return false;
             bytes32 devId = abi.decode(a.data[1:33], (bytes32));
+            bytes32 rootId = desta.rootOf(devId);
+            if (rootId == bytes32(0)) return false;
+
             IDESTA.PackedState memory s = desta.getDeviceState(devId);
+            if ((s.cfg & (FLAG_ACTIVE | FLAG_SLASHED)) != FLAG_ACTIVE) return false;
 
-            // Reject unknown or slashed devices (slashing propagates across rotations in DESTA)
-            if (s.cfg == 0 || (s.cfg & FLAG_SLASHED) != 0) return false;
-
-            // Inherit prior checkpoint across key-rotation lineage if not yet checkpointed under devId
-            Checkpoint memory cp = _resolveCheckpoint(devId);
+            Checkpoint memory cp = lastCkpt[rootId];
             if (s.epoch <= cp.epoch) return false;
 
-            uint256 win = uint256(1) << ((s.cfg >> 8) & 0x1f);
-            uint256 totalSlots = uint256(s.epoch - cp.epoch) * win;
-            if (s.cumulativeGaps < cp.gaps) return false;
+            uint64 dEpochs = uint64(s.epoch - cp.epoch);
+            if (maxWindowEpochs != 0 && dEpochs > maxWindowEpochs) return false;
 
-            uint256 deltaGaps = uint256(s.cumulativeGaps - cp.gaps);
-            if (deltaGaps > totalSlots) return false;
+            if (s.cumulativeGaps < cp.gaps || s.cumulativeExcursions < cp.excursions) return false;
+            uint48 dGap   = s.cumulativeGaps - cp.gaps;
+            uint40 dExcur = s.cumulativeExcursions - cp.excursions;
 
-            uint256 availBps = ((totalSlots - deltaGaps) * BPS_DENOM) / totalSlots;
-            if (availBps < minAvailBps) return false;
+            uint256 win   = uint256(1) << ((s.cfg >> 8) & 0x1F);
+            uint256 total = uint256(dEpochs) * win;
+            if (uint256(dGap) > total) return false;
+            if ((total - uint256(dGap)) * 10_000 < total * minAvailBps) return false;
+            if (dExcur > maxWindowExcursions) return false;
 
-            lastCkpt[devId] = Checkpoint({epoch: s.epoch, gaps: s.cumulativeGaps});
-            emit SLACheckpointMinted(devId, cp.epoch, s.epoch, uint64(deltaGaps), availBps);
+            lastCkpt[rootId] = Checkpoint({
+                epoch:       s.epoch,
+                gaps:        s.cumulativeGaps,
+                excursions:  s.cumulativeExcursions,
+                failedCount: cp.failedCount
+            });
+
+            emit SLACheckpointMinted(rootId, devId, cp.epoch, s.epoch, dGap, dExcur);
             return true;
         }
 
         return false;
     }
 
-    function onRevoke(
-        Attestation calldata a,
-        uint256 /* value */
-    ) external view returns (bool) {
+    function onRevoke(Attestation calldata a, uint256 /*value*/) public view returns (bool) {
         if (msg.sender != eas) revert OnlyEAS();
         if (a.data.length < 33) return false;
-
-        // Because EpochAttestation is a static ABI tuple, a.data[1:33] encodes deviceId in both modes
         bytes32 devId = abi.decode(a.data[1:33], (bytes32));
         return (desta.getDeviceState(devId).cfg & FLAG_SLASHED) != 0;
     }
 
-    // =========================================================================
-    // Internal Helpers
-    // =========================================================================
-
-    function _resolveCheckpoint(bytes32 devId) internal view returns (Checkpoint memory cp) {
-        cp = lastCkpt[devId];
-        if (cp.epoch != 0) return cp;
-
-        bytes32 cur = desta.predecessorOf(devId);
-        for (uint256 hop = 0; hop < MAX_ROT_HOPS && cur != bytes32(0); ) {
-            cp = lastCkpt[cur];
-            if (cp.epoch != 0) return cp;
-            cur = desta.predecessorOf(cur);
-            unchecked {
-                ++hop;
-            }
+    function settleFailedWindow(bytes32 devId)
+        external
+        returns (uint40 fromEpoch, uint40 toEpoch)
+    {
+        bytes32 rootId = desta.rootOf(devId);
+        IDESTA.PackedState memory s = desta.getDeviceState(devId);
+        if (rootId == bytes32(0) || (s.cfg & (FLAG_ACTIVE | FLAG_SLASHED)) != FLAG_ACTIVE) {
+            revert DeviceNotActive(devId);
         }
-        return Checkpoint({epoch: 0, gaps: 0});
+
+        Checkpoint memory cp = lastCkpt[rootId];
+        if (s.epoch <= cp.epoch) revert NoPendingEpochs(rootId, s.epoch);
+
+        uint64 dEpochs = uint64(s.epoch - cp.epoch);
+        uint48 dGap    = s.cumulativeGaps - cp.gaps;
+        uint40 dExcur  = s.cumulativeExcursions - cp.excursions;
+        uint256 win    = uint256(1) << ((s.cfg >> 8) & 0x1F);
+        uint256 total  = uint256(dEpochs) * win;
+
+        bool availBreach  = uint256(dGap) > total || (total - uint256(dGap)) * 10_000 < total * minAvailBps;
+        bool excurBreach  = dExcur > maxWindowExcursions;
+        bool windowBreach = maxWindowEpochs != 0 && dEpochs > maxWindowEpochs;
+
+        if (!availBreach && !excurBreach && !windowBreach) {
+            revert WindowCompliant(rootId, cp.epoch, s.epoch);
+        }
+
+        fromEpoch = cp.epoch;
+        toEpoch   = s.epoch;
+
+        lastCkpt[rootId] = Checkpoint({
+            epoch:       s.epoch,
+            gaps:        s.cumulativeGaps,
+            excursions:  s.cumulativeExcursions,
+            failedCount: cp.failedCount + 1
+        });
+
+        emit SLAWindowFailed(rootId, devId, fromEpoch, toEpoch, dGap, dExcur);
     }
 }

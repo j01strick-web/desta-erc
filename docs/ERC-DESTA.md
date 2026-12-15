@@ -1,7 +1,7 @@
 ---
 eip: XXXX
 title: Deterministic Edge-State and Hardware Telemetry Attestations (DESTA)
-description: Curve-agile, O(1)-storage, gap-evident hardware telemetry commitment registry supporting EIP-7951 secp256r1, secp256k1, and ERC-1271.
+description: Curve-agile, O(1)-storage, gap- and excursion-evident telemetry commitment registry supporting EIP-7951 secp256r1, secp256k1, and ERC-1271.
 author: James Wesley Strickland (@j01strick-web)
 discussions-to: https://ethereum-magicians.org/
 status: Draft
@@ -13,30 +13,32 @@ requires: 712, 1271, 4844, 7951
 
 ## Abstract
 
-This ERC defines `IDESTA`, a minimal stateful commitment interface for authenticating high-frequency physical telemetry and edge-device state transitions on EVM chains. `IDESTA` unifies verification across `secp256k1` (`0x01`), NIST P-256 / `secp256r1` via `EIP-7951` precompile `0x100` (`0x02`), and `ERC-1271` smart-contract gateways (`0x03`) under a single `EIP-712` typed-data envelope. Each registered device occupies one mutable 256-bit packed continuity slot (`head96 | epoch64 | cumulativeGaps64 | cfg32`) that enforces strict epoch monotonicity, rolling hash-chain linkage, and hardware-signed presence/gap bitmask accounting—preventing selective packet culling by untrusted operators while preserving liveness across WAN partitions and power brownouts.
+This ERC defines `IDESTA`, a minimal stateful commitment interface for authenticating high-frequency physical telemetry and edge-device state transitions on EVM chains. `IDESTA` unifies verification across `secp256k1` (`0x01`), NIST P-256 / `secp256r1` via `EIP-7951` precompile `0x100` (`0x02`), and `ERC-1271` smart-contract gateways (`0x03`) under a canonical `EIP-712` typed-data envelope. Each registered device occupies one mutable 256-bit packed continuity word (`head96 | epoch40 | cumulativeGaps48 | cumulativeExcursions40 | cfg32`) enforcing strict epoch monotonicity, rolling hash-chain linkage, global key uniqueness, and hardware-signed presence/gap and SLA-excursion accounting—preventing selective packet culling by untrusted gateways while preserving liveness across WAN partitions and power brownouts.
 
 ## Motivation
 
-DePIN networks, tokenized RWA monitors, and cyber-physical SLA contracts require non-repudiable physical telemetry from sub-watt edge hardware hosted by potentially Byzantine site operators. Two barriers hinder direct hardware-to-EVM settlement today:
+DePIN networks, tokenized RWA covenant monitors, and cyber-physical SLA contracts settle economic payouts from physical sensor streams hosted by potentially Byzantine site operators. Two structural barriers hinder direct edge-to-EVM settlement:
 
-1. **Curve Mismatch:** Industrial secure elements (ATECC608B, OPTIGA Trust M, EdgeLock SE050) and TPM 2.0 modules standardize on NIST P-256 (`secp256r1`), which became affordable on Ethereum L1 only after Fusaka activated `EIP-7951` (`0x100`, `6,900` gas).
-2. **Selective-Omission Vulnerability:** Stateless attestation schemas (including generic schema registries and stateless signature verifiers such as `ERC-7913`) validate signatures in isolation and cannot distinguish malicious operator packet culling from benign wireless burst loss, whereas naive per-sample nonces deadlock on power brownouts and bloat storage.
+1. **Curve Mismatch:** Fixed-function industrial secure elements (`ATECC608B`, `OPTIGA Trust M`), TPM 2.0 attestation keys, and WebAuthn authenticators standardize on NIST P-256 (`secp256r1`), which became native on Ethereum L1 with Fusaka's `EIP-7951` (`0x100`, `6,900` gas).
+2. **Selective-Omission & Payload-Withholding Vulnerability:** Stateless attestation schemas (including generic schema registries and stateless signature verifiers such as `ERC-7913`) validate signatures in isolation and cannot distinguish malicious operator packet dropping from wireless burst loss, whereas naive per-sample nonces deadlock on brownout resets and bloat EVM state.
 
-`IDESTA` standardizes an $O(1)$-storage, gap-evident epoch commitment state machine with agnostic data-availability pointers (`calldata`, `CIDv1`, `EIP-4844` blobs), stateless fraud-proof slashing, and gap-preserving key rotation.
+`IDESTA` standardizes an $O(1)$-storage, gap- and excursion-evident epoch state machine with agnostic data-availability commitments (`calldata`, `CIDv1`, `EIP-4844` blobs), mandatory dual-signed key rotation, $O(1)$ lineage-root tracking, and composable collateral slashing via `IDESTASlashHook`.
 
 ## Specification
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in RFC 2119 and RFC 8174.
 
-### 1. Device Identity and Genesis Anchor
+### 1. Device Identity, Key Uniqueness, and Genesis Anchor
 
-Each device MUST be registered with signature scheme `alg` (`0x01` = `secp256k1`, `0x02` = `secp256r1`, `0x03` = `ERC-1271`), window exponent `log2Window` ($d \in [0, 16]$, capacity $N = 2^d$), optional `rehashSha256` flag (for FIPS/WebAuthn P-256 hardware), encoded public key `pkEncoded`, 32-byte `salt`, and `admin` address:
+Each device MUST be registered with signature scheme `alg` (`0x01` = `secp256k1`, `0x02` = `secp256r1`, `0x03` = `ERC-1271`), window exponent `log2Window` ($d \in [0, 16]$, capacity $N = 2^d$), optional `rehashSha256` flag (`alg == 0x02` only), encoded public key `pkEncoded`, 32-byte `salt`, and `admin` address (an EOA or `IDESTASlashHook` staking vault):
 
 - `alg == 0x01`: `pkEncoded` MUST be 20 bytes encoding a non-zero Ethereum address.
 - `alg == 0x02`: `pkEncoded` MUST be 64 bytes `(qx || qy)` satisfying $0 \le q_x, q_y < p_r$, $(q_x, q_y) \neq (0, 0)$, and $q_y^2 \equiv q_x^3 - 3q_x + b_r \pmod{p_r}$.
 - `alg == 0x03`: `pkEncoded` MUST be 20 bytes encoding a contract address with `code.length > 0`.
 
-The registry MUST derive the deterministic device identifier and genesis chain anchor as:
+To prevent fresh-salt gap resets or post-slashing key recycling, registries MUST track `keyHash = keccak256(uint8(alg) || pkEncoded)` across all registrations and rotations and MUST revert with `KeyAlreadyRegistered(keyHash)` if `keyHash` was previously enrolled.
+
+The registry MUST initialize `rootOf[deviceId] = deviceId` and derive `deviceId` and genesis chain anchor `h_0` as:
 
 ```text
 deviceId = keccak256("DESTA_DEV_V1" || uint256(block.chainid) || address(this) || uint8(alg) || keccak256(pkEncoded) || salt)
@@ -50,49 +52,51 @@ Each registered `deviceId` MUST maintain a single mutable 256-bit state word pac
 | Bits | Width | Field | Semantics |
 |---|---:|---|---|
 | `255..160` | 96 | `head96` | `bytes12(h_e)` (most-significant 96 bits of rolling chain head) |
-| `159..96` | 64 | `epoch` | Latest anchored strictly monotonic epoch counter (`0` at genesis) |
-| `95..32` | 64 | `cumulativeGaps` | Cumulative count of unattested sample slots across `[1..epoch]` |
-| `31..0` | 32 | `cfg` | `[0]=rehashSha256`, `[1]=active`, `[2]=rotated`, `[3]=slashed`, `[8..12]=log2Window`, `[16..23]=alg` |
+| `159..120` | 40 | `epoch` | Latest anchored strictly monotonic epoch counter (`0` at genesis) |
+| `119..72` | 48 | `cumulativeGaps` | Cumulative unattested sample slots $\Gamma_e$ across `[1..epoch]` |
+| `71..32` | 40 | `cumulativeExcursions` | Cumulative attested SLA excursion slots $\Xi_e$ across `[1..epoch]` |
+| `31..0` | 32 | `cfg` | `[0]=rehashSha256`, `[1]=active`, `[2]=rotated`, `[3]=slashed`, `[8..12]=log2Window`, `[16..23]=alg`, `[24..31]=rotDepth` |
 
-### 3. Positional Domain-Separated Merkle Tree and Bitmask
+### 3. Positional Domain-Separated Merkle Tree, Bitmask, and Chain Transition
 
-For epoch $e \ge 1$ and slot $j \in [0, N)$, the presence bitmask `B_e` MUST be serialized in `ceil(N / 8)` bytes MSB-first (slot `j` at byte `j >> 3`, bit `7 - (j & 7)`), with any unused trailing bits for $N < 8$ strictly zero. Leaves and internal nodes MUST use single-byte domain tags:
+For epoch $e \ge 1$ and slot $j \in [0, N)$, presence bitmask `B_e` MUST be serialized in `ceil(N / 8)` bytes MSB-first (slot `j` at byte `j >> 3`, bit `7 - (j & 7)`), with unused trailing bits for $N < 8$ strictly zero. Tree nodes MUST use single-byte domain tags:
 
 - Present leaf (`B_e[j] == 1`): `keccak256(0x00 || uint64(e) || uint16(j) || bytes16(salt) || bytes32(sampleHash))`
 - Gap sentinel (`B_e[j] == 0`): `keccak256(0x02 || uint64(e) || uint16(j) || uint8(reasonCode))`
 - Internal node: `keccak256(0x01 || left || right)` folded strictly by bit `(j >> level) & 1`
 
-The rolling state-hash chain advances as:
+Verifiers MUST enforce `gapCount <= N` and `excursionCount <= N - gapCount`, advancing the rolling state-hash chain as:
 
 ```text
-h_e = keccak256(h_{e-1} || uint64(e) || merkleRoot || bitmaskHash)
+h_e = keccak256(h_{e-1} || uint64(e) || merkleRoot || bitmaskHash || uint32(excursionCount))
 ```
 
-### 4. Canonical `EIP-712` Envelope and Signature Verification
+### 4. Canonical `EIP-712` Envelope and Signature Dispatch
 
 The `EIP-712` domain MUST use `name = "DESTA"`, `version = "1"`, `chainId = block.chainid`, and `verifyingContract = address(this)`. The canonical primary typehashes are:
 
 ```text
-EpochAttestation(bytes32 deviceId,uint64 epoch,bytes32 stateHead,bytes32 merkleRoot,bytes32 bitmaskHash,uint32 gapCount,uint8 daMode,bytes32 daCommitment)
+EpochAttestation(bytes32 deviceId,uint64 epoch,bytes32 stateHead,bytes32 merkleRoot,bytes32 bitmaskHash,uint32 gapCount,uint32 excursionCount,uint8 daMode,bytes32 daCommitment)
 KeyRotation(bytes32 oldDeviceId,bytes32 newDeviceId,uint64 rotationEpoch)
 DeviceRevocation(bytes32 deviceId,uint8 reasonCode,uint64 finalEpoch)
 ```
 
-Implementations MUST enforce canonical low-$s$ bounds ($0 < s \le \lfloor n/2 \rfloor$) for both `0x01` and `0x02`, MUST check `callOk && returndatasize() == 32 && returnWord == 1` on `STATICCALL` to `0x100`, and MUST apply a bounded `STATICCALL` gas cap (RECOMMENDED: `100,000` gas) for `0x03`.
+Implementations MUST enforce canonical low-$s$ bounds ($0 < s \le \lfloor n/2 \rfloor$) for `0x01` and `0x02`, MUST check `callOk && returndatasize() == 32 && returnWord == 1` on `STATICCALL` to `0x100`, and MUST apply a bounded `STATICCALL` gas cap (RECOMMENDED: `100,000` gas) for `0x03`.
 
 ### 5. Data-Availability Modes (`daMode`)
 
 - `0x00` (None): `daCommitment == 0` and `daAux.length == 0`.
-- `0x01` (Calldata): `keccak256(daAux) == daCommitment`.
-- `0x02` (CIDv1): `daCommitment != 0` and `daAux.length == 0`.
-- `0x03` (EIP-4844 Blob): `daAux` is 1 byte (`blobIdx`) or 5 bytes (`blobIdx || uint32(blobOffset)`). `vB = blobhash(blobIdx)` MUST be non-zero; if `daCommitment != 0`, `vB == daCommitment` MUST hold (pre-bound); if `daCommitment == 0` (late-bound), `vB` is emitted as `resolvedDaPtr` in `EpochAnchored`.
+- `0x01` (Calldata): `keccak256(daAux) == daCommitment` (synchronous L1 payload availability).
+- `0x02` (CIDv1): `daCommitment != 0` and `daAux.length == 0` (offchain content-addressed multihash).
+- `0x03` (EIP-4844 Blob): `daAux` is 1 byte (`blobIdx`) or 5 bytes (`blobIdx || uint32(blobOffset)`). `vB = blobhash(blobIdx)` MUST be non-zero; if `daCommitment != 0`, `vB == daCommitment` MUST hold (pre-bound); if `daCommitment == 0` (late-bound), `vB` is emitted as `resolvedDaPtr` in `EpochAnchored`. Note that late-bound `0x03` commits to blob presence rather than KZG payload equivalence inside the EVM; onchain SLA contracts SHOULD gate directly on hardware-signed `gapCount` and `excursionCount` or require watchtower verification within the 18.2-day consensus custody window.
 
-### 6. Fraud Challenges, Gap-Preserving Rotation, and Revocation
+### 6. Lineage Slashing, Dual-Signed Key Rotation, and Revocation
 
-- `challengeEquivocation`: MUST slash `deviceId` (and propagate forward along rotated successors) if two valid signatures exist for the same `(deviceId, epoch)` with distinct `EpochAttestation` struct hashes (`xiA != xiB`). Re-signing an identical struct hash MUST NOT slash.
-- `challengeBitmaskFraud`: Given a valid signed attestation and bitmask preimage matching `bitmaskHash`, MUST slash if `leafData.length == 0` and either popcount contradicts `gapCount` or trailing padding ($N < 8$) is non-zero (`fraudType = 0x02`), OR if `leafData` (`48` B present opening or `1` B gap reason) proves a Merkle leaf tag contradicting `B_e[slotIdx]` (`fraudType = 0x03`).
-- `rotateDeviceKey`: MUST copy `(head96, epoch, cumulativeGaps)` verbatim to `newDeviceId`, set `rotated = 1` and `active = 0` on `oldDeviceId`, record `predecessorOf[newDeviceId] = oldDeviceId`, and keep `oldDeviceId` challengeable for prior epochs.
-- `revokeDevice`: MUST monotonically clear `active` without erasing `(head96, epoch, cumulativeGaps)`. Once inactive, a `deviceId` MUST NOT be reactivated.
+- `challengeEquivocation`: Given two valid signed attestations at the same `epoch >= 1` sharing `rootOf(attA.deviceId) == rootOf(attB.deviceId)`, MUST slash the entire lineage from `rootId` forward if either `attA.deviceId != attB.deviceId` (cross-rotation double-signing) or `xiA != xiB` (same-key split-view fork). Benign same-key re-signing (`idA == idB && xiA == xiB`) MUST NOT slash.
+- `challengeBitmaskFraud`: Given a valid signed attestation and bitmask preimage matching `bitmaskHash`, MUST slash the lineage if `leafData.length == 0` and either popcount contradicts `gapCount` or trailing padding ($N < 8$) is non-zero (`fraudType = 0x02`), OR if `leafData` (`48` B present opening or `1` B gap reason) proves a Merkle leaf tag contradicting `B_e[slotIdx]` (`fraudType = 0x03`).
+- `IDESTASlashHook`: Each lineage MUST be slashable at most once. When `admin` has deployed code, `_slashLineage` SHOULD invoke `IDESTASlashHook(admin).onDeviceSlashed(rootId, deviceId, epoch, fraudType, msg.sender)` under a bounded gas cap (`150,000` gas) after setting `slashed = 1` across the lineage.
+- `rotateDeviceKey`: MUST require `dualAuthSig = abi.encode(oldSig, newSig)` verified against BOTH the outgoing key and incoming key over `KeyRotation(oldDeviceId, newDeviceId, rotEpoch)` (no unilateral admin bypass), cap lineage depth (`MAX_ROTATIONS = 64`), copy `(head96, epoch, cumulativeGaps, cumulativeExcursions)` and `rootOf` verbatim to `newDeviceId`, set `rotated = 1` and `active = 0` on `oldDeviceId`, and retain `oldDeviceId` credentials for historical fraud challenges.
+- `revokeDevice`: Authorized by `admin` (`selfSig.length == 0`) or hardware signature (`DeviceRevocation`); MUST monotonically clear `active` without erasing accumulated counters.
 
 ### 7. Solidity Interface (`IDESTA`)
 
@@ -100,25 +104,26 @@ See [`src/interfaces/IDESTA.sol`](../src/interfaces/IDESTA.sol).
 
 ## Rationale
 
-- **96-bit onchain chain head (`head96`) with 256-bit calldata witness:** Packs all mutable device state into one 256-bit word (`5,000` gas steady-state cold `SLOAD` + warm `SSTORE`) while preserving $\Omega(2^{96})$ targeted second-preimage resistance because `head96` is committed onchain before the next epoch is queried.
-- **Late-bound `EIP-4844` attachment:** Avoids KZG computation on sub-watt MCUs and enables multi-device blob multiplexing while preserving end-to-end data integrity via hardware-signed `merkleRoot` and `bitmaskHash`.
-- **Branchless 256-bit SWAR popcount:** Prevents gas griefing in `challengeBitmaskFraud` at $N=2048$ (`57,127` L1 gas vs. `348,179` gas for naive byte-wise loops).
+- **Onchain `excursionCount` & `cumulativeExcursions` in 256 bits:** Packing 40-bit epoch (`1.1e12` epochs), 48-bit gap (`2.8e14` slots), and 40-bit excursion counters alongside `head96` and `cfg` inside one EVM word ensures SLA breaches remain visible and settleable onchain even when raw offchain DA payloads (`0x00`, `0x02`, late-bound `0x03`) are withheld.
+- **$O(1)$ `rootOf` lineage indexing:** Eliminates fixed-hop predecessor loops in downstream resolvers (`DESTAEASResolver`) and blocks retired-key double-crediting across arbitrary rotation depths.
+- **Branchless 256-bit SWAR popcount:** Evaluates 2,048-bit masks in 8 word iterations inside `challengeBitmaskFraud`, preventing bit-loop gas griefing.
 
 ## Backwards Compatibility
 
-`IDESTA` introduces a new standalone registry interface with no modifications to existing ERC standards. Chains without `EIP-7951` or `RIP-7212` MAY substitute an audited Solidity P-256 verifier inside `_verifySig` while preserving identical ABIs, events, and `EIP-712` digests.
+`IDESTA` introduces a standalone registry interface with no breaking changes to existing ERCs. Networks lacking `EIP-7951` or `RIP-7212` MAY substitute an audited Solidity P-256 verifier inside `_verifySig` while preserving ABI and `EIP-712` compatibility.
 
 ## Reference Implementation
 
-- Core registry: [`src/DESTA.sol`](../src/DESTA.sol) (`14,043` B runtime bytecode, `solc 0.8.31`, `osaka`)
-- EAS adapter: [`src/adapters/DESTAEASResolver.sol`](../src/adapters/DESTAEASResolver.sol) (`4,160` B, 16-hop rotation-safe checkpoint inheritance)
-- Test & benchmark suite: [`test/DESTA.t.sol`](../test/DESTA.t.sol) and [`test/DESTABench.t.sol`](../test/DESTABench.t.sol) (`34/34` passing tests, `2,000` fuzz runs)
+- Core registry: [`src/DESTA.sol`](../src/DESTA.sol) (`solc 0.8.31`, `osaka`)
+- Lineage-safe EAS adapter: [`src/adapters/DESTAEASResolver.sol`](../src/adapters/DESTAEASResolver.sol)
+- Conformance, adversarial & cold-storage benchmark suite: [`test/DESTA.t.sol`](../test/DESTA.t.sol), [`test/DESTABench.t.sol`](../test/DESTABench.t.sol)
 
 ## Security Considerations
 
-- **EIP-7951 silent-failure semantics:** Precompile `0x100` returns `success = 1` with `0` return bytes on invalid signatures; verifiers MUST check `returndatasize() == 32` and `returnWord == 1`.
-- **Mode `0x03` (`ERC-1271`) mutability:** Smart gateways whose owners can rotate internally may invalidate historical fraud proofs unless signers are immutable or epoch-snapshotted.
-- **Analog front-end boundary:** Cryptographic attestation begins at the secure-element boundary; physical sensor spoofing prior to ADC conversion requires physical tamper enclosures or spatial cross-correlation.
+- **Hardware sealing boundary & pre-seal buffering:** A discrete external-digest secure element (`ATECC608B`, `OPTIGA Trust M`) isolates the private key from an untrusted network gateway, but signs whatever 32-byte digest crosses its board bus. Defending against a physical board-level adversary therefore requires executing sampling, Merkle-frontier folding, bitmasking, and excursion counting inside a trusted sensing-and-sealing boundary (e.g., an ARM Cortex-M33 TrustZone secure world or physically potted module), and buffering or encrypting intra-epoch readings prior to atomic epoch sealing so an operator cannot observe an incoming excursion and cut power mid-epoch to convert a breach into a brownout gap.
+- **Hardware provenance & enrollment gating:** Permissionless registration proves key possession and uniqueness, not silicon authenticity. Production deployments requiring hardware attestation SHOULD gate `registerDevice` behind a wrapper verifying manufacturer X.509 / DAA certificates (e.g., Microchip/Infineon batch certificates or TPM EK certs).
+- **Non-volatile memory wear & oscillator manipulation:** High-rate epoch sealing (`100 Hz`, $N = 2048 \Rightarrow 20.48\text{ s}$/epoch) exceeds fixed-address EEPROM endurance (`~400k` writes $\approx 95$ days) unless backed by wear-leveled ring buffers, FRAM, or TrustZone internal flash counters. Deployments defending against physical clock overclocking MAY bind a recent L1 block hash via `EIP-2935` inside epoch metadata to establish a cryptographic lower bound on sealing time.
+- **EIP-7951 silent-failure & Mode `0x03` mutability:** Verifiers MUST enforce `returndatasize() == 32` on `0x100`, and `ERC-1271` gateways requiring historical slashability MUST retain epoch-indexed or immutable signer quorums.
 
 ## Copyright
 

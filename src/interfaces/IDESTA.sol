@@ -1,54 +1,66 @@
 // SPDX-License-Identifier: CC0-1.0
 pragma solidity ^0.8.31;
 
+/// @title IDESTASlashHook — Optional Collateral-Slashing Callback Interface
+/// @notice Implemented by bonded staking or SLA vault contracts acting as a device `admin`.
+interface IDESTASlashHook {
+    /// @notice Invoked (gas-capped, non-blocking) when a device lineage is convicted of fraud.
+    /// @param rootId Canonical genesis device identifier for the lineage.
+    /// @param deviceId Specific device record against which fraud was proven.
+    /// @param epoch Epoch index of the fraudulent attestation.
+    /// @param fraudType 0x01 = split-view equivocation, 0x02 = popcount/padding mismatch, 0x03 = leaf-tag contradiction.
+    /// @param challenger Address that submitted the valid fraud proof.
+    function onDeviceSlashed(
+        bytes32 rootId,
+        bytes32 deviceId,
+        uint64 epoch,
+        uint8 fraudType,
+        address challenger
+    ) external;
+}
+
 /// @title IDESTA — Deterministic Edge-State and Hardware Telemetry Attestations
-/// @notice Minimal, curve-agile ERC interface for gap-evident, O(1)-storage hardware telemetry anchoring.
+/// @notice Curve-agile, O(1)-storage, gap- and excursion-evident hardware telemetry commitment interface.
 interface IDESTA {
     // =========================================================================
     // Canonical Structs
     // =========================================================================
 
-    /// @notice Eight-field EIP-712 signed epoch commitment payload.
     struct EpochAttestation {
-        bytes32 deviceId;      // Domain-separated device identifier (Eq. 14)
-        uint64  epoch;         // Strictly monotonic epoch index (e = e_prev + 1)
-        bytes32 stateHead;     // Rolling chain head h_e recomputed onchain from h_prev
-        bytes32 merkleRoot;    // Positional salted Merkle root R_e (tags 0x00/0x01/0x02)
-        bytes32 bitmaskHash;   // Keccak256(B_e) over packed MSB-first presence bitmask
-        uint32  gapCount;      // g_e = N - popcount(B_e), bounded by 0 <= g_e <= N
-        uint8   daMode;        // 0x00=None, 0x01=Calldata, 0x02=CIDv1, 0x03=EIP4844Blob
-        bytes32 daCommitment;  // Payload digest, CIDv1 multihash, or versioned blob hash v_B
+        bytes32 deviceId;       // Domain-separated device identifier
+        uint64  epoch;          // Strictly monotonic epoch index (e = e_prev + 1)
+        bytes32 stateHead;      // Rolling chain head h_e (recomputed onchain from h_prev)
+        bytes32 merkleRoot;     // Positional salted Merkle root R_e (tags 0x00/0x01/0x02)
+        bytes32 bitmaskHash;    // Keccak256(B_e) over packed MSB-first presence bitmask
+        uint32  gapCount;       // g_e = N - popcount(B_e), bounded by 0 <= g_e <= N
+        uint32  excursionCount; // x_e = hardware-attested SLA excursion count (0 <= x_e <= N - g_e)
+        uint8   daMode;         // 0x00=None, 0x01=Calldata, 0x02=CIDv1, 0x03=EIP4844Blob
+        bytes32 daCommitment;   // Payload digest, CIDv1 hash, or pre-bound versioned blob hash v_B
     }
 
-    /// @notice Single-word 256-bit packed onchain continuity state per device.
-    /// @dev cfg bit layout:
-    ///      [0]     = rehashSha256 (Mode 0x02 SHA-256 wrapper before EIP-7951)
-    ///      [1]     = active
-    ///      [2]     = rotated
-    ///      [3]     = slashed
-    ///      [8..12] = log2(N) window exponent d in [0, 16]
-    ///      [16..23]= alg (0x01=secp256k1, 0x02=secp256r1, 0x03=ERC-1271)
-    ///      [24..31]= reserved
     struct PackedState {
-        bytes12 head96;         // MSB_96(h_e) truncated rolling chain head
-        uint64  epoch;          // Latest anchored monotonic epoch counter
-        uint64  cumulativeGaps; // Cumulative unattested slots Gamma_e across [1..e]
-        uint32  cfg;            // Packed configuration, curve mode, and terminal status flags
+        bytes12 head96;               // [255..160] MSB_96(h_e) truncated rolling chain head
+        uint40  epoch;                // [159..120] Latest anchored monotonic epoch counter
+        uint48  cumulativeGaps;       // [119..72]  Cumulative unattested slots Gamma_e across [1..e]
+        uint40  cumulativeExcursions; // [71..32]   Cumulative attested SLA excursions Xi_e across [1..e]
+        uint32  cfg;                  // [31..0]    [0]=rehashSha256,[1]=active,[2]=rot,[3]=slashed,[8..12]=log2(N),[16..23]=alg,[24..31]=rotDepth
     }
 
     // =========================================================================
     // Custom Errors
     // =========================================================================
 
-    error DeviceAlreadyRegistered(bytes32 deviceId);
     error DeviceUnknown(bytes32 deviceId);
+    error DeviceAlreadyRegistered(bytes32 deviceId);
+    error KeyAlreadyRegistered(bytes32 keyHash);
     error DeviceInactive(bytes32 deviceId);
-    error InvalidSchemeOrKey(uint8 alg);
     error InvalidWindowExponent(uint8 log2Window);
+    error InvalidSchemeOrKey(uint8 alg);
     error InvalidEpochSequence(uint64 expected, uint64 provided);
     error InvalidChainLink(bytes12 expectedHead96, bytes12 providedHead96);
     error InvalidStateHead(bytes32 expected, bytes32 provided);
     error InvalidGapCount(uint32 gapCount, uint32 windowSize);
+    error InvalidExcursionCount(uint32 excursionCount, uint32 presentCount);
     error InvalidDACommitment(uint8 daMode, bytes32 expected, bytes32 actual);
     error InvalidSignature(bytes32 deviceId, uint8 alg);
     error InvalidBitmaskLength(uint256 expected, uint256 provided);
@@ -76,11 +88,13 @@ interface IDESTA {
         bytes32 merkleRoot,
         bytes32 bitmaskHash,
         uint32 gapCount,
+        uint32 excursionCount,
         uint8 daMode,
         bytes32 resolvedDaPtr
     );
 
     event DeviceKeyRotated(
+        bytes32 indexed rootId,
         bytes32 indexed oldId,
         bytes32 indexed newId,
         uint64 rotEpoch
@@ -92,10 +106,10 @@ interface IDESTA {
         uint64 finalEpoch
     );
 
-    /// @dev fraudType: 0x01=split-view equivocation, 0x02=bitmask popcount mismatch, 0x03=leaf-tag mismatch
     event DeviceSlashed(
+        bytes32 indexed rootId,
         bytes32 indexed deviceId,
-        uint64 indexed epoch,
+        uint64 epoch,
         uint8 fraudType,
         address indexed challenger
     );
@@ -134,13 +148,6 @@ interface IDESTA {
         bytes calldata sigB
     ) external;
 
-    /// @notice Convicts a signer that commits an inconsistent bitmask popcount or leaf tag.
-    /// @param bitmask  Packed MSB-first bitmask preimage (ceil(N/8) bytes) matching att.bitmaskHash.
-    /// @param slotIdx  Target slot index j in [0, N) (ignored when leafData.length == 0).
-    /// @param leafData Empty for popcount-only fraud; 48 bytes (bytes16 salt || bytes32 sampleHash)
-    ///                 for a 0x00 telemetry opening contradicting B_e[j]==0; or 1 byte (uint8 reasonCode)
-    ///                 for a 0x02 gap sentinel opening contradicting B_e[j]==1.
-    /// @param proof    Positional Merkle sibling path of length d = log2(N) (empty if popcount-only).
     function challengeBitmaskFraud(
         EpochAttestation calldata att,
         bytes calldata sig,
@@ -166,12 +173,18 @@ interface IDESTA {
     ) external;
 
     // =========================================================================
-    // O(1) State & O(log N) Merkle Audit View Verifiers
+    // O(1) State, Lineage & O(log N) Merkle Audit View Verifiers
     // =========================================================================
 
     function getDeviceState(bytes32 deviceId) external view returns (PackedState memory state);
 
+    function rootOf(bytes32 deviceId) external view returns (bytes32);
+
     function predecessorOf(bytes32 deviceId) external view returns (bytes32);
+
+    function successorOf(bytes32 deviceId) external view returns (bytes32);
+
+    function isKeyRegistered(uint8 alg, bytes calldata pkEncoded) external view returns (bool);
 
     function domainSeparator() external view returns (bytes32);
 

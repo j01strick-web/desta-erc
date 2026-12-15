@@ -4,443 +4,526 @@ pragma solidity ^0.8.31;
 import {Test, console2} from "forge-std/Test.sol";
 import {IDESTA} from "../src/interfaces/IDESTA.sol";
 import {DESTA} from "../src/DESTA.sol";
-import {DESTAEASResolver} from "../src/adapters/DESTAEASResolver.sol";
+import {DESTAEASResolver, Attestation} from "../src/adapters/DESTAEASResolver.sol";
+import {MockERC1271Gateway, MockStakingVault} from "./DESTA.t.sol";
 
-/// @notice Self-contained 2-of-3 secp256k1 ERC-1271 gateway for isolated cold-storage benchmarks.
-contract BenchERC1271Gateway {
-    bytes4 internal constant MAGIC = 0x1626ba7e;
-    address public immutable owner0;
-    address public immutable owner1;
-    address public immutable owner2;
-
-    constructor(address _o0, address _o1, address _o2) {
-        owner0 = _o0;
-        owner1 = _o1;
-        owner2 = _o2;
+/// @notice Faithful minimal EAS core registry modeling EAS's persistent UID storage & resolver hook.
+contract BenchmarkEASRegistry {
+    struct StoredRecord {
+        bytes32 schema;
+        address attester;
+        uint64  time;
+        bool    revocable;
+        bytes32 dataHash;
     }
 
-    function isValidSignature(bytes32 hash, bytes calldata sig) external view returns (bytes4) {
-        if (sig.length != 130) return 0xffffffff;
-        address rec0 = _recover(hash, sig[0:65]);
-        address rec1 = _recover(hash, sig[65:130]);
-        if (rec0 == address(0) || rec1 == address(0) || rec0 == rec1) return 0xffffffff;
-        if (_isOwner(rec0) && _isOwner(rec1)) return MAGIC;
-        return 0xffffffff;
+    mapping(bytes32 => address) public schemaResolver;
+    mapping(bytes32 => StoredRecord) internal _records;
+    uint256 internal _bump;
+
+    event Attested(address indexed recipient, address indexed attester, bytes32 uid, bytes32 indexed schemaUID);
+
+    function registerSchema(bytes32 schemaUID, address resolver) external {
+        schemaResolver[schemaUID] = resolver;
     }
 
-    function _isOwner(address a) internal view returns (bool) {
-        return a == owner0 || a == owner1 || a == owner2;
-    }
+    function attest(
+        bytes32 schemaUID,
+        address recipient,
+        bool revocable,
+        bytes calldata data
+    ) external returns (bytes32 uid) {
+        address resolver = schemaResolver[schemaUID];
+        require(resolver != address(0), "unknown schema");
 
-    function _recover(bytes32 hash, bytes calldata s) internal pure returns (address) {
-        bytes32 r = bytes32(s[0:32]);
-        bytes32 sv = bytes32(s[32:64]);
-        uint8 v = uint8(s[64]);
-        return ecrecover(hash, v, r, sv);
+        uid = keccak256(abi.encodePacked(schemaUID, recipient, msg.sender, block.timestamp, data, _bump));
+        if (_records[uid].schema != bytes32(0)) {
+            unchecked { ++_bump; }
+            uid = keccak256(abi.encodePacked(schemaUID, recipient, msg.sender, block.timestamp, data, _bump));
+        }
+
+        _records[uid] = StoredRecord({
+            schema:    schemaUID,
+            attester:  msg.sender,
+            time:      uint64(block.timestamp),
+            revocable: revocable,
+            dataHash:  keccak256(data)
+        });
+
+        Attestation memory a = Attestation({
+            uid:            uid,
+            schema:         schemaUID,
+            time:           uint64(block.timestamp),
+            expirationTime: 0,
+            revocationTime: 0,
+            refUID:         bytes32(0),
+            recipient:      recipient,
+            attester:       msg.sender,
+            revocable:      revocable,
+            data:           data
+        });
+
+        bool ok = DESTAEASResolver(resolver).attest(a);
+        require(ok, "resolver rejected");
+
+        emit Attested(recipient, msg.sender, uid, schemaUID);
     }
 }
 
-/// @title DESTABench — Isolated Cold-Storage L1 Gas Benchmarks (Fusaka / EIP-7951 / EIP-7623)
-/// @notice Registers all devices in setUp() so every test_* executes against cold EIP-2929 storage.
-///         Uses isolated external CALL metering directly from revm (exact L1 tx gas including 21,000
-///         base + EIP-2028/EIP-7623 calldata floor + cold storage, with zero manual double-counting).
+/// @title DESTABench — Isolated Cold-Storage Post-Fusaka (`osaka`) L1 Transaction Gas Benchmarks
 contract DESTABench is Test {
-    uint256 internal constant K1_N =
-        0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141;
-    uint256 internal constant K1_HALF_N =
-        0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
     uint256 internal constant R1_N =
         0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551;
     uint256 internal constant R1_HALF_N =
         0x7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8;
+    uint256 internal constant K1_N =
+        0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141;
+    uint256 internal constant K1_HALF_N =
+        0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
 
-    uint256 internal constant PK_K1     = 0xA11CE01;
-    uint256 internal constant PK_R1     = 0xB0B0002;
-    uint256 internal constant PK_R1_NEW = 0xB0B0003;
-    uint256 internal constant PK_GW0    = 0xC001001;
-    uint256 internal constant PK_GW1    = 0xC001002;
-    uint256 internal constant PK_GW2    = 0xC001003;
+    uint256 internal constant PK_K1_SINGLE    = 0xB001;
+    uint256 internal constant PK_K1_BATCH64   = 0xB002;
+    uint256 internal constant PK_R1_SINGLE    = 0xC001;
+    uint256 internal constant PK_R1_SHA256    = 0xC002;
+    uint256 internal constant PK_R1_BLOB      = 0xC003;
+    uint256 internal constant PK_R1_BATCH16   = 0xC004;
+    uint256 internal constant PK_R1_BATCH64   = 0xC005;
+    uint256 internal constant PK_R1_EQUIV     = 0xC006;
+    uint256 internal constant PK_R1_SWAR      = 0xC007;
+    uint256 internal constant PK_R1_ROT_OLD   = 0xC008;
+    uint256 internal constant PK_R1_ROT_NEW   = 0xC009;
+    uint256 internal constant PK_R1_REVOKE    = 0xC00A;
+    uint256 internal constant PK_R1_EAS_M1    = 0xC00B;
+    uint256 internal constant PK_R1_EAS_M2    = 0xC00C;
+    uint256 internal constant PK_R1_FEAS_M1   = 0xC00D;
+    uint256 internal constant PK_R1_FEAS_M2   = 0xC00E;
+    uint256 internal constant PK_R1_SETTLE    = 0xC00F;
+    uint256 internal constant PK_R1_REG_FRESH = 0xC0FF;
+
+    uint256 internal gwPk1 = 0xD001;
+    uint256 internal gwPk2 = 0xD002;
+    uint256 internal gwPk3 = 0xD003;
 
     DESTA internal desta;
-    DESTAEASResolver internal resolver;
-    BenchERC1271Gateway internal gateway;
+    DESTAEASResolver internal mockCallerResolver;
+    BenchmarkEASRegistry internal easRegistry;
+    DESTAEASResolver internal fullEasResolver;
+    MockERC1271Gateway internal gateway;
+    MockStakingVault internal vault;
 
-    address internal admin = makeAddr("bench-admin");
+    bytes32 internal cachedDomSep;
+    bytes32 internal cachedEpTypehash;
+    bytes32 internal cachedRotTypehash;
+    bytes32 internal cachedRevTypehash;
+    bytes32 internal constant SCHEMA_UID = keccak256("DESTA-TELEMETRY-SLA-V1");
 
-    bytes32 internal domSep;
-    bytes32 internal attTypeHash;
-    bytes32 internal rotTypeHash;
-
-    bytes32 internal idK1;
-    bytes32 internal h0K1;
-
-    bytes32 internal idR1Raw;
-    bytes32 internal h0R1Raw;
-
-    bytes32 internal idR1Sha;
-    bytes32 internal h0R1Sha;
-
-    bytes32 internal idGw;
-    bytes32 internal h0Gw;
-
-    bytes32 internal idEasSla;
-    bytes32 internal h0EasSla;
+    bytes32 internal idK1Single;
+    bytes32 internal idK1Batch64;
+    bytes32 internal idR1Single;
+    bytes32 internal idR1Sha256;
+    bytes32 internal idR1Blob;
+    bytes32 internal idGwSingle;
+    bytes32 internal idR1Batch16;
+    bytes32 internal idR1Batch64;
+    bytes32 internal idR1Equiv;
+    bytes32 internal idR1Swar;
+    bytes32 internal idR1RotOld;
+    bytes32 internal idR1Revoke;
+    bytes32 internal idR1EasM1;
+    bytes32 internal idR1EasM2;
+    bytes32 internal idR1FullEasM1;
+    bytes32 internal idR1FullEasM2;
+    bytes32 internal idR1Settle;
 
     function setUp() public {
+        vm.deal(address(this), 100 ether);
+
         desta = new DESTA();
-        resolver = new DESTAEASResolver(desta, address(this), 9900);
-        gateway = new BenchERC1271Gateway(vm.addr(PK_GW0), vm.addr(PK_GW1), vm.addr(PK_GW2));
+        cachedDomSep      = desta.domainSeparator();
+        cachedEpTypehash  = desta.EPOCH_ATTESTATION_TYPEHASH();
+        cachedRotTypehash = desta.KEY_ROTATION_TYPEHASH();
+        cachedRevTypehash = desta.DEVICE_REVOCATION_TYPEHASH();
 
-        domSep = desta.domainSeparator();
-        attTypeHash = desta.EPOCH_ATTESTATION_TYPEHASH();
-        rotTypeHash = desta.KEY_ROTATION_TYPEHASH();
+        mockCallerResolver = new DESTAEASResolver(desta, address(this), 9900, 2, 64);
 
-        idK1 = desta.registerDevice(
-            0x01, 11, false, abi.encodePacked(vm.addr(PK_K1)), bytes32("COLD-K1"), admin
+        easRegistry     = new BenchmarkEASRegistry();
+        fullEasResolver = new DESTAEASResolver(desta, address(easRegistry), 9900, 2, 64);
+        easRegistry.registerSchema(SCHEMA_UID, address(fullEasResolver));
+
+        _sortGwKeys();
+        gateway = new MockERC1271Gateway(vm.addr(gwPk1), vm.addr(gwPk2), vm.addr(gwPk3));
+        vault   = new MockStakingVault(address(desta));
+
+        idK1Single    = desta.registerDevice(0x01, 11, false, abi.encodePacked(vm.addr(PK_K1_SINGLE)),  bytes32("b1"),  address(this));
+        idK1Batch64   = desta.registerDevice(0x01, 11, false, abi.encodePacked(vm.addr(PK_K1_BATCH64)), bytes32("b2"),  address(this));
+        idR1Single    = _regR1(PK_R1_SINGLE,  11, false, bytes32("b3"),  address(this));
+        idR1Sha256    = _regR1(PK_R1_SHA256,  11, true,  bytes32("b4"),  address(this));
+        idR1Blob      = _regR1(PK_R1_BLOB,    11, false, bytes32("b5"),  address(this));
+        idGwSingle    = desta.registerDevice(0x03, 11, false, abi.encodePacked(address(gateway)),       bytes32("b6"),  address(this));
+        idR1Batch16   = _regR1(PK_R1_BATCH16, 11, false, bytes32("b7"),  address(this));
+        idR1Batch64   = _regR1(PK_R1_BATCH64, 11, false, bytes32("b8"),  address(this));
+        idR1Equiv     = _regR1(PK_R1_EQUIV,   11, false, bytes32("b9"),  address(this));
+        idR1Swar      = _regR1(PK_R1_SWAR,    11, false, bytes32("b10"), address(this));
+        idR1RotOld    = _regR1(PK_R1_ROT_OLD, 11, false, bytes32("b11"), address(this));
+        idR1Revoke    = _regR1(PK_R1_REVOKE,  11, false, bytes32("b12"), address(this));
+        idR1EasM1     = _regR1(PK_R1_EAS_M1,  11, false, bytes32("b13"), address(this));
+        idR1EasM2     = _regR1(PK_R1_EAS_M2,  11, false, bytes32("b14"), address(this));
+        idR1FullEasM1 = _regR1(PK_R1_FEAS_M1, 11, false, bytes32("b15"), address(this));
+        idR1FullEasM2 = _regR1(PK_R1_FEAS_M2, 11, false, bytes32("b16"), address(this));
+        idR1Settle    = _regR1(PK_R1_SETTLE,  11, false, bytes32("b17"), address(this));
+
+        bytes32 h0M2 = _genesisHead(idR1EasM2);
+        IDESTA.EpochAttestation memory aM2 = _buildAtt(
+            idR1EasM2, 1, h0M2, keccak256("m2r"), keccak256("m2b"), 4, 0, 0x02, keccak256("m2c")
         );
-        h0K1 = _genesisHead(idK1);
+        desta.anchorEpoch(aM2, h0M2, _signP256(PK_R1_EAS_M2, _attDigest(aM2), false), "");
 
-        (uint256 qx, uint256 qy) = vm.publicKeyP256(PK_R1);
-        bytes memory pkR1 = abi.encodePacked(qx, qy);
-
-        idR1Raw = desta.registerDevice(0x02, 11, false, pkR1, bytes32("COLD-R1-RAW"), admin);
-        h0R1Raw = _genesisHead(idR1Raw);
-
-        idR1Sha = desta.registerDevice(0x02, 11, true, pkR1, bytes32("COLD-R1-SHA"), admin);
-        h0R1Sha = _genesisHead(idR1Sha);
-
-        idGw = desta.registerDevice(
-            0x03, 11, false, abi.encodePacked(address(gateway)), bytes32("COLD-GW"), admin
+        bytes32 h0FM2 = _genesisHead(idR1FullEasM2);
+        IDESTA.EpochAttestation memory aFM2 = _buildAtt(
+            idR1FullEasM2, 1, h0FM2, keccak256("fm2r"), keccak256("fm2b"), 4, 0, 0x02, keccak256("fm2c")
         );
-        h0Gw = _genesisHead(idGw);
+        desta.anchorEpoch(aFM2, h0FM2, _signP256(PK_R1_FEAS_M2, _attDigest(aFM2), false), "");
 
-        idEasSla = desta.registerDevice(0x02, 11, false, pkR1, bytes32("COLD-EAS-SLA"), admin);
-        h0EasSla = _genesisHead(idEasSla);
-        IDESTA.EpochAttestation memory ep1 = _buildAtt(
-            idEasSla, 1, h0EasSla, keccak256("SLA-R1"), keccak256("SLA-B1"), 5, 0x02, keccak256("CID-SLA1")
+        bytes32 h0Set = _genesisHead(idR1Settle);
+        IDESTA.EpochAttestation memory aSet = _buildAtt(
+            idR1Settle, 1, h0Set, keccak256("sr"), keccak256("sb"), 10, 5, 0x02, keccak256("sc")
         );
-        desta.anchorEpoch(ep1, h0EasSla, _signP256(PK_R1, _attDigest(ep1), false), "");
+        desta.anchorEpoch(aSet, h0Set, _signP256(PK_R1_SETTLE, _attDigest(aSet), false), "");
     }
 
-    // =========================================================================
-    // Table III Cold-Storage L1 Benchmarks
-    // =========================================================================
-
-    function test_Bench_01_RegisterDevice_Secp256r1() public {
-        (uint256 qx, uint256 qy) = vm.publicKeyP256(PK_R1_NEW);
-        bytes memory callData = abi.encodeCall(
-            desta.registerDevice,
-            (0x02, 11, false, abi.encodePacked(qx, qy), bytes32("FRESH-REG"), admin)
+    function test_Bench_01_RegisterDevice_R1() public {
+        (uint256 qx, uint256 qy) = vm.publicKeyP256(PK_R1_REG_FRESH);
+        bytes memory cd = abi.encodeCall(
+            DESTA.registerDevice,
+            (0x02, 11, false, abi.encodePacked(qx, qy), bytes32("fresh-reg"), address(this))
         );
-        _logTx("registerDevice (0x02 secp256r1)", address(desta), callData);
+        _measureAndLog("registerDevice (0x02 secp256r1)", address(desta), cd, 0);
     }
 
-    function test_Bench_02_AnchorEpoch_Secp256k1_CIDv1() public {
+    function test_Bench_02_AnchorEpoch_K1_DA02() public {
+        bytes32 h0 = _genesisHead(idK1Single);
         IDESTA.EpochAttestation memory att = _buildAtt(
-            idK1, 1, h0K1, keccak256("R1"), keccak256("B1"), 4, 0x02, keccak256("CID1")
+            idK1Single, 1, h0, keccak256("rk1"), keccak256("bk1"), 5, 1, 0x02, keccak256("cidk1")
         );
-        bytes memory sig = _signK1(PK_K1, _attDigest(att));
-        bytes memory callData = abi.encodeCall(desta.anchorEpoch, (att, h0K1, sig, bytes("")));
-        _logTx("anchorEpoch (0x01 secp256k1, DA 0x02)", address(desta), callData);
+        bytes memory cd = abi.encodeCall(
+            DESTA.anchorEpoch, (att, h0, _signK1(PK_K1_SINGLE, _attDigest(att)), "")
+        );
+        _measureAndLog("anchorEpoch (0x01 secp256k1, DA 0x02)", address(desta), cd, 2048);
     }
 
-    function test_Bench_03_AnchorEpoch_Secp256r1_EIP7951_CIDv1() public {
+    function test_Bench_03_AnchorEpoch_R1_EIP7951_DA02() public {
+        bytes32 h0 = _genesisHead(idR1Single);
         IDESTA.EpochAttestation memory att = _buildAtt(
-            idR1Raw, 1, h0R1Raw, keccak256("R1"), keccak256("B1"), 7, 0x02, keccak256("CID1")
+            idR1Single, 1, h0, keccak256("rr1"), keccak256("br1"), 5, 1, 0x02, keccak256("cidr1")
         );
-        bytes memory sig = _signP256(PK_R1, _attDigest(att), false);
-        bytes memory callData = abi.encodeCall(desta.anchorEpoch, (att, h0R1Raw, sig, bytes("")));
-        _logTx("anchorEpoch (0x02 secp256r1 EIP-7951, DA 0x02)", address(desta), callData);
+        bytes memory cd = abi.encodeCall(
+            DESTA.anchorEpoch, (att, h0, _signP256(PK_R1_SINGLE, _attDigest(att), false), "")
+        );
+        _measureAndLog("anchorEpoch (0x02 secp256r1 EIP-7951, DA 0x02)", address(desta), cd, 2048);
     }
 
-    function test_Bench_04_AnchorEpoch_Secp256r1_Sha256Rehash_CIDv1() public {
+    function test_Bench_04_AnchorEpoch_R1_Sha256Wrapper() public {
+        bytes32 h0 = _genesisHead(idR1Sha256);
         IDESTA.EpochAttestation memory att = _buildAtt(
-            idR1Sha, 1, h0R1Sha, keccak256("R1"), keccak256("B1"), 7, 0x02, keccak256("CID1")
+            idR1Sha256, 1, h0, keccak256("rsha"), keccak256("bsha"), 5, 1, 0x02, keccak256("cidsha")
         );
-        bytes memory sig = _signP256(PK_R1, _attDigest(att), true);
-        bytes memory callData = abi.encodeCall(desta.anchorEpoch, (att, h0R1Sha, sig, bytes("")));
-        _logTx("anchorEpoch (0x02 secp256r1 + SHA256, DA 0x02)", address(desta), callData);
+        bytes memory cd = abi.encodeCall(
+            DESTA.anchorEpoch, (att, h0, _signP256(PK_R1_SHA256, _attDigest(att), true), "")
+        );
+        _measureAndLog("anchorEpoch (0x02 secp256r1 + SHA-256, DA 0x02)", address(desta), cd, 2048);
     }
 
-    function test_Bench_05_AnchorEpoch_Secp256r1_EIP4844Blob() public {
-        bytes32 vB = bytes32(
-            (uint256(0x01) << 248) | (uint256(keccak256("BENCH-BLOB-0")) & ((uint256(1) << 248) - 1))
-        );
-        bytes32[] memory hashes = new bytes32[](1);
-        hashes[0] = vB;
-        vm.blobhashes(hashes);
+    function test_Bench_05_AnchorEpoch_R1_DA03_LateBoundBlob() public {
+        bytes32 vB = bytes32(uint256(0x01) << 248 | uint256(uint248(uint256(sha256("peerdas-blob")))));
+        bytes32[] memory blobs = new bytes32[](1);
+        blobs[0] = vB;
+        vm.blobhashes(blobs);
 
+        bytes32 h0 = _genesisHead(idR1Blob);
         IDESTA.EpochAttestation memory att = _buildAtt(
-            idR1Raw, 1, h0R1Raw, keccak256("R1"), keccak256("B1"), 7, 0x03, bytes32(0)
+            idR1Blob, 1, h0, keccak256("rblob"), keccak256("bblob"), 5, 1, 0x03, bytes32(0)
         );
-        bytes memory sig = _signP256(PK_R1, _attDigest(att), false);
-        bytes memory daAux = abi.encodePacked(uint8(0), uint32(1024));
-        bytes memory callData = abi.encodeCall(desta.anchorEpoch, (att, h0R1Raw, sig, daAux));
-        _logTx("anchorEpoch (0x02 secp256r1, DA 0x03 EIP-4844)", address(desta), callData);
+        bytes memory cd = abi.encodeCall(
+            DESTA.anchorEpoch,
+            (att, h0, _signP256(PK_R1_BLOB, _attDigest(att), false), abi.encodePacked(uint8(0), uint32(0)))
+        );
+        _measureAndLog("anchorEpoch (0x02 secp256r1, DA 0x03 Blob)", address(desta), cd, 2048);
     }
 
-    function test_Bench_06_AnchorEpoch_ERC1271_2of3_CIDv1() public {
+    function test_Bench_06_AnchorEpoch_ERC1271_2of3() public {
+        bytes32 h0 = _genesisHead(idGwSingle);
         IDESTA.EpochAttestation memory att = _buildAtt(
-            idGw, 1, h0Gw, keccak256("R1"), keccak256("B1"), 0, 0x02, keccak256("CID1")
+            idGwSingle, 1, h0, keccak256("rgw"), keccak256("bgw"), 5, 1, 0x02, keccak256("cidgw")
         );
-        bytes memory sig = abi.encodePacked(_signK1(PK_GW0, _attDigest(att)), _signK1(PK_GW1, _attDigest(att)));
-        bytes memory callData = abi.encodeCall(desta.anchorEpoch, (att, h0Gw, sig, bytes("")));
-        _logTx("anchorEpoch (0x03 ERC-1271 2-of-3, DA 0x02)", address(desta), callData);
+        bytes32 dig = _attDigest(att);
+        bytes memory sig = bytes.concat(_signK1(gwPk1, dig), _signK1(gwPk2, dig));
+        bytes memory cd = abi.encodeCall(DESTA.anchorEpoch, (att, h0, sig, ""));
+        _measureAndLog("anchorEpoch (0x03 ERC-1271 2-of-3, DA 0x02)", address(desta), cd, 2048);
     }
 
-    function test_Bench_07_AnchorEpochBatch_16_Secp256r1() public {
-        _runBatchBench("anchorEpochBatch (m=16, 0x02 secp256r1)", idR1Raw, h0R1Raw, 16, true);
+    function test_Bench_07_AnchorEpochBatch_m16_R1() public {
+        bytes memory cd = _buildBatchCalldata(idR1Batch16, PK_R1_BATCH16, true, 16);
+        _measureAndLog("anchorEpochBatch (m=16, 0x02 secp256r1)", address(desta), cd, 16 * 2048);
     }
 
-    function test_Bench_08_AnchorEpochBatch_64_Secp256r1() public {
-        _runBatchBench("anchorEpochBatch (m=64, 0x02 secp256r1)", idR1Raw, h0R1Raw, 64, true);
+    function test_Bench_08_AnchorEpochBatch_m64_R1() public {
+        bytes memory cd = _buildBatchCalldata(idR1Batch64, PK_R1_BATCH64, true, 64);
+        _measureAndLog("anchorEpochBatch (m=64, 0x02 secp256r1)", address(desta), cd, 64 * 2048);
     }
 
-    function test_Bench_09_AnchorEpochBatch_64_Secp256k1() public {
-        _runBatchBench("anchorEpochBatch (m=64, 0x01 secp256k1)", idK1, h0K1, 64, false);
+    function test_Bench_09_AnchorEpochBatch_m64_K1() public {
+        bytes memory cd = _buildBatchCalldata(idK1Batch64, PK_K1_BATCH64, false, 64);
+        _measureAndLog("anchorEpochBatch (m=64, 0x01 secp256k1)", address(desta), cd, 64 * 2048);
     }
 
-    function test_Bench_10_ChallengeEquivocation_Secp256r1() public {
-        IDESTA.EpochAttestation memory a = _buildAtt(
-            idR1Raw, 1, h0R1Raw, keccak256("VIEW-A"), keccak256("B1"), 0, 0x02, keccak256("CID-A")
+    function test_Bench_10_ChallengeEquivocation_R1() public {
+        bytes32 h0 = _genesisHead(idR1Equiv);
+        IDESTA.EpochAttestation memory attA = _buildAtt(
+            idR1Equiv, 1, h0, keccak256("eqA"), keccak256("bmA"), 0, 0, 0x00, bytes32(0)
         );
-        IDESTA.EpochAttestation memory b = _buildAtt(
-            idR1Raw, 1, h0R1Raw, keccak256("VIEW-B"), keccak256("B1"), 0, 0x02, keccak256("CID-B")
+        IDESTA.EpochAttestation memory attB = _buildAtt(
+            idR1Equiv, 1, h0, keccak256("eqB"), keccak256("bmB"), 1, 0, 0x00, bytes32(0)
         );
-        bytes memory sigA = _signP256(PK_R1, _attDigest(a), false);
-        bytes memory sigB = _signP256(PK_R1, _attDigest(b), false);
-        bytes memory callData = abi.encodeCall(desta.challengeEquivocation, (a, sigA, b, sigB));
-        _logTx("challengeEquivocation (2x 0x02 secp256r1)", address(desta), callData);
+        bytes memory cd = abi.encodeCall(
+            DESTA.challengeEquivocation,
+            (
+                attA,
+                _signP256(PK_R1_EQUIV, _attDigest(attA), false),
+                attB,
+                _signP256(PK_R1_EQUIV, _attDigest(attB), false)
+            )
+        );
+        _measureAndLog("challengeEquivocation (2x 0x02 secp256r1)", address(desta), cd, 0);
     }
 
-    function test_Bench_11_ChallengeBitmaskFraud_Popcount_N2048() public {
-        bytes memory bm = new bytes(256); // 2048 bits: 10 zero bits -> 10 true gaps
-        for (uint256 i = 0; i < 256; i++) bm[i] = 0xff;
-        for (uint256 g = 0; g < 10; g++) bm[g] = 0xfe;
-
-        IDESTA.EpochAttestation memory att = _buildAtt(
-            idR1Raw, 1, h0R1Raw, keccak256("R1"), keccak256(bm), 0, 0x02, keccak256("CID1")
+    function test_Bench_11_ChallengeBitmaskFraud_SWAR_N2048() public {
+        bytes memory bm = new bytes(256);
+        for (uint256 i; i < 256; ++i) bm[i] = 0xFF;
+        bytes32 h0 = _genesisHead(idR1Swar);
+        IDESTA.EpochAttestation memory dishonest = _buildAtt(
+            idR1Swar, 1, h0, keccak256("swarR"), keccak256(bm), 7, 0, 0x00, bytes32(0)
         );
-        bytes memory sig = _signP256(PK_R1, _attDigest(att), false);
-        bytes memory callData = abi.encodeCall(
-            desta.challengeBitmaskFraud, (att, sig, bm, 0, bytes(""), new bytes32[](0))
+        bytes32[] memory emptyProof = new bytes32[](0);
+        bytes memory cd = abi.encodeCall(
+            DESTA.challengeBitmaskFraud,
+            (dishonest, _signP256(PK_R1_SWAR, _attDigest(dishonest), false), bm, 0, "", emptyProof)
         );
-        _logTx("challengeBitmaskFraud (SWAR popcount, N=2048)", address(desta), callData);
+        _measureAndLog("challengeBitmaskFraud (SWAR, N=2048)", address(desta), cd, 0);
     }
 
-    function test_Bench_12_RotateDeviceKey_DualSig_Secp256r1() public {
-        (uint256 newQx, uint256 newQy) = vm.publicKeyP256(PK_R1_NEW);
-        bytes memory newPkEnc = abi.encodePacked(newQx, newQy);
-        bytes32 newSalt = bytes32("COLD-ROT-NEW");
+    function test_Bench_12_RotateDeviceKey_DualSig_R1() public {
+        (uint256 qxNew, uint256 qyNew) = vm.publicKeyP256(PK_R1_ROT_NEW);
+        bytes memory newPkEnc = abi.encodePacked(qxNew, qyNew);
+        bytes32 newSalt = bytes32("rot-bench-new");
         bytes32 expectedNewId = keccak256(
-            abi.encodePacked("DESTA_DEV_V1", block.chainid, address(desta), uint8(0x02), keccak256(newPkEnc), newSalt)
-        );
-        bytes32 rotDigest = keccak256(
             abi.encodePacked(
-                bytes2(0x1901),
-                domSep,
-                keccak256(abi.encode(rotTypeHash, idR1Raw, expectedNewId, uint64(0)))
+                "DESTA_DEV_V1",
+                block.chainid,
+                address(desta),
+                uint8(0x02),
+                keccak256(newPkEnc),
+                newSalt
+            )
+        );
+        bytes32 rotDig = keccak256(
+            abi.encodePacked(
+                "\x19\x01",
+                cachedDomSep,
+                keccak256(abi.encode(cachedRotTypehash, idR1RotOld, expectedNewId, uint64(0)))
             )
         );
         bytes memory dualSig = abi.encode(
-            _signP256(PK_R1, rotDigest, false),
-            _signP256(PK_R1_NEW, rotDigest, false)
+            _signP256(PK_R1_ROT_OLD, rotDig, false),
+            _signP256(PK_R1_ROT_NEW, rotDig, false)
         );
-        bytes memory callData = abi.encodeCall(
-            desta.rotateDeviceKey, (idR1Raw, 0x02, false, newPkEnc, newSalt, dualSig)
+        bytes memory cd = abi.encodeCall(
+            DESTA.rotateDeviceKey, (idR1RotOld, 0x02, false, newPkEnc, newSalt, dualSig)
         );
-        _logTx("rotateDeviceKey (dual-sig 0x02 secp256r1)", address(desta), callData);
+        _measureAndLog("rotateDeviceKey (dual-sig 0x02 secp256r1)", address(desta), cd, 0);
     }
 
-    function test_Bench_13_VerifySampleAndGap_Depth11_Pure() public {
-        uint64 epoch = 42;
-        uint16 slot = 1337;
-        bytes16 salt = bytes16(keccak256("s-1337"));
-        bytes32 sampleHash = keccak256("sample-1337");
+    function test_Bench_13_RevokeDevice_SelfSig_R1() public {
+        bytes32 revDig = keccak256(
+            abi.encodePacked(
+                "\x19\x01",
+                cachedDomSep,
+                keccak256(abi.encode(cachedRevTypehash, idR1Revoke, uint8(0x01), uint64(0)))
+            )
+        );
+        bytes memory cd = abi.encodeCall(
+            DESTA.revokeDevice, (idR1Revoke, 0x01, _signP256(PK_R1_REVOKE, revDig, false))
+        );
+        _measureAndLog("revokeDevice (self-signed 0x02 secp256r1)", address(desta), cd, 0);
+    }
 
+    function test_Bench_14_VerifySampleAndGapProofs_Depth11() public {
         bytes32[] memory proof = new bytes32[](11);
-        for (uint256 i = 0; i < 11; i++) proof[i] = keccak256(abi.encode("sib", i));
+        for (uint256 i; i < 11; ++i) proof[i] = keccak256(abi.encode("sib", i));
 
-        bytes32 sampleRoot = _foldProof(
-            keccak256(abi.encodePacked(uint8(0x00), epoch, slot, salt, sampleHash)), slot, proof
-        );
-        bytes32 gapRoot = _foldProof(
-            keccak256(abi.encodePacked(uint8(0x02), epoch, slot, uint8(0x01))), slot, proof
-        );
+        bytes16 salt = bytes16(keccak256("s"));
+        bytes32 sh = keccak256("x");
+        bytes32 curSample = keccak256(abi.encodePacked(uint8(0x00), uint64(1), uint16(42), salt, sh));
+        bytes32 curGap = keccak256(abi.encodePacked(uint8(0x02), uint64(1), uint16(42), uint8(0x01)));
+        uint16 idx = 42;
+        for (uint256 r; r < 11; ++r) {
+            if (((idx >> r) & 1) == 0) {
+                curSample = keccak256(abi.encodePacked(uint8(0x01), curSample, proof[r]));
+                curGap    = keccak256(abi.encodePacked(uint8(0x01), curGap, proof[r]));
+            } else {
+                curSample = keccak256(abi.encodePacked(uint8(0x01), proof[r], curSample));
+                curGap    = keccak256(abi.encodePacked(uint8(0x01), proof[r], curGap));
+            }
+        }
 
         bytes memory cdSample = abi.encodeCall(
-            desta.verifySampleInclusion, (sampleRoot, epoch, slot, salt, sampleHash, proof)
+            DESTA.verifySampleInclusion, (curSample, 1, 42, salt, sh, proof)
         );
-        uint256 sampleStatic = _measureStaticGas(address(desta), cdSample);
-        uint256 sampleL1 = _measureIsolatedL1TxGas(address(desta), cdSample);
-        console2.log(
-            string.concat(
-                "BENCH | verifySampleInclusion (d=11) | internal_exec=", vm.toString(sampleStatic),
-                " | standalone_L1_tx=", vm.toString(sampleL1),
-                " | cdBytes=", vm.toString(cdSample.length)
-            )
-        );
+        _measureAndLog("verifySampleInclusion (d=11)", address(desta), cdSample, 0);
 
         bytes memory cdGap = abi.encodeCall(
-            desta.verifyGapSentinel, (gapRoot, epoch, slot, uint8(0x01), proof)
+            DESTA.verifyGapSentinel, (curGap, 1, 42, 0x01, proof)
         );
-        uint256 gapStatic = _measureStaticGas(address(desta), cdGap);
-        uint256 gapL1 = _measureIsolatedL1TxGas(address(desta), cdGap);
-        console2.log(
-            string.concat(
-                "BENCH | verifyGapSentinel (d=11)     | internal_exec=", vm.toString(gapStatic),
-                " | standalone_L1_tx=", vm.toString(gapL1),
-                " | cdBytes=", vm.toString(cdGap.length)
-            )
-        );
+        _measureAndLog("verifyGapSentinel (d=11)", address(desta), cdGap, 0);
     }
 
-    function test_Bench_14_EASResolver_Mode01_Sync() public {
+    function test_Bench_15_EASResolver_Mode01_ResolverOnly() public {
+        bytes32 h0 = _genesisHead(idR1EasM1);
         IDESTA.EpochAttestation memory att = _buildAtt(
-            idR1Raw, 1, h0R1Raw, keccak256("R1"), keccak256("B1"), 5, 0x02, keccak256("CID1")
+            idR1EasM1, 1, h0, keccak256("em1r"), keccak256("em1b"), 2, 0, 0x02, keccak256("em1c")
         );
-        bytes memory sig = _signP256(PK_R1, _attDigest(att), false);
-        DESTAEASResolver.Attestation memory aSync = _makeEasAtt(
-            abi.encodePacked(uint8(0x01), abi.encode(att, h0R1Raw, sig, bytes("")))
+        bytes memory payload = abi.encodePacked(
+            uint8(0x01), abi.encode(att, h0, _signP256(PK_R1_EAS_M1, _attDigest(att), false), bytes(""))
         );
-        bytes memory cdSync = abi.encodeCall(resolver.onAttest, (aSync, 0));
-        _logTx("DESTAEASResolver.onAttest (Mode 0x01 sync)", address(resolver), cdSync);
+        bytes memory cd = abi.encodeCall(DESTAEASResolver.onAttest, (_easAtt(payload), 0));
+        _measureAndLog("DESTAEASResolver.onAttest Mode 0x01 (resolver-only)", address(mockCallerResolver), cd, 0);
     }
 
-    function test_Bench_15_EASResolver_Mode02_SLA() public {
-        DESTAEASResolver.Attestation memory aSla = _makeEasAtt(abi.encodePacked(uint8(0x02), idEasSla));
-        bytes memory cdSla = abi.encodeCall(resolver.onAttest, (aSla, 0));
-        _logTx("DESTAEASResolver.onAttest (Mode 0x02 SLA)", address(resolver), cdSla);
+    function test_Bench_16_EASResolver_Mode02_ResolverOnly() public {
+        bytes memory payload = abi.encodePacked(uint8(0x02), abi.encode(idR1EasM2));
+        bytes memory cd = abi.encodeCall(DESTAEASResolver.onAttest, (_easAtt(payload), 0));
+        _measureAndLog("DESTAEASResolver.onAttest Mode 0x02 (resolver-only)", address(mockCallerResolver), cd, 0);
     }
 
-    // =========================================================================
-    // Measurement & Crypto Helpers
-    // =========================================================================
+    function test_Bench_17_FullEAS_EndToEnd_Mode01() public {
+        bytes32 h0 = _genesisHead(idR1FullEasM1);
+        IDESTA.EpochAttestation memory att = _buildAtt(
+            idR1FullEasM1, 1, h0, keccak256("fem1r"), keccak256("fem1b"), 2, 0, 0x02, keccak256("fem1c")
+        );
+        bytes memory dataM1 = abi.encodePacked(
+            uint8(0x01), abi.encode(att, h0, _signP256(PK_R1_FEAS_M1, _attDigest(att), false), bytes(""))
+        );
+        bytes memory cdM1 = abi.encodeCall(
+            BenchmarkEASRegistry.attest, (SCHEMA_UID, address(this), true, dataM1)
+        );
+        _measureAndLog("Full EAS.attest + Resolver Mode 0x01 (incl. EAS SSTORE)", address(easRegistry), cdM1, 0);
+    }
 
-    function _runBatchBench(
+    function test_Bench_18_FullEAS_EndToEnd_Mode02() public {
+        bytes memory dataM2 = abi.encodePacked(uint8(0x02), abi.encode(idR1FullEasM2));
+        bytes memory cdM2 = abi.encodeCall(
+            BenchmarkEASRegistry.attest, (SCHEMA_UID, address(this), true, dataM2)
+        );
+        _measureAndLog("Full EAS.attest + Resolver Mode 0x02 (incl. EAS SSTORE)", address(easRegistry), cdM2, 0);
+    }
+
+    function test_Bench_19_EASResolver_SettleFailedWindow() public {
+        bytes memory cd = abi.encodeCall(DESTAEASResolver.settleFailedWindow, (idR1Settle));
+        _measureAndLog("DESTAEASResolver.settleFailedWindow", address(mockCallerResolver), cd, 0);
+    }
+
+    function _measureAndLog(
         string memory label,
-        bytes32 devId,
-        bytes32 initHead,
-        uint256 m,
-        bool useP256
+        address target,
+        bytes memory cd,
+        uint256 totalSamples
     ) internal {
+        uint256 codeSz = target.code.length;
+        codeSz;
+
+        uint256 g0 = gasleft();
+        (bool ok, ) = target.call(cd);
+        uint256 rawDelta = g0 - gasleft();
+        require(ok, "benchmark call reverted");
+
+        uint256 execGas = rawDelta > 100 ? rawDelta - 100 : rawDelta;
+
+        uint256 zeroBytes;
+        uint256 nzBytes;
+        for (uint256 i; i < cd.length; ++i) {
+            if (cd[i] == 0) ++zeroBytes;
+            else ++nzBytes;
+        }
+
+        uint256 stdTxGas  = 21_000 + (4 * zeroBytes + 16 * nzBytes) + execGas;
+        uint256 floor7623 = 21_000 + 10 * (zeroBytes + 4 * nzBytes);
+        uint256 l1TxGas   = stdTxGas >= floor7623 ? stdTxGas : floor7623;
+
+        if (totalSamples > 0) {
+            uint256 perSampleX100 = (l1TxGas * 100) / totalSamples;
+            console2.log(
+                string.concat(
+                    label,
+                    " | L1_tx_gas=", vm.toString(l1TxGas),
+                    " | exec=", vm.toString(execGas),
+                    " | calldata_B=", vm.toString(cd.length),
+                    " | floor7623=", vm.toString(floor7623),
+                    " | gas_per_sample_x100=", vm.toString(perSampleX100)
+                )
+            );
+        } else {
+            console2.log(
+                string.concat(
+                    label,
+                    " | L1_tx_gas=", vm.toString(l1TxGas),
+                    " | exec=", vm.toString(execGas),
+                    " | calldata_B=", vm.toString(cd.length),
+                    " | floor7623=", vm.toString(floor7623)
+                )
+            );
+        }
+    }
+
+    function _buildBatchCalldata(
+        bytes32 devId,
+        uint256 pk,
+        bool isR1,
+        uint256 m
+    ) internal view returns (bytes memory) {
+        bytes32 h0 = _genesisHead(devId);
         IDESTA.EpochAttestation[] memory atts = new IDESTA.EpochAttestation[](m);
         bytes[] memory sigs = new bytes[](m);
-        bytes[] memory daAuxs = new bytes[](m);
+        bytes[] memory auxs = new bytes[](m);
 
-        bytes32 rolling = initHead;
-        for (uint256 i = 0; i < m; i++) {
-            uint64 ep = uint64(i + 1);
+        bytes32 prev = h0;
+        for (uint256 i; i < m; ++i) {
             atts[i] = _buildAtt(
                 devId,
-                ep,
-                rolling,
-                keccak256(abi.encode("R", ep)),
-                keccak256(abi.encode("B", ep)),
-                uint32(i % 5),
+                uint64(i + 1),
+                prev,
+                keccak256(abi.encode("br", i)),
+                keccak256(abi.encode("bb", i)),
+                uint32(i % 7),
+                uint32(i % 2),
                 0x02,
-                keccak256(abi.encode("CID", ep))
+                keccak256(abi.encode("bc", i))
             );
-            bytes32 d = _attDigest(atts[i]);
-            sigs[i] = useP256 ? _signP256(PK_R1, d, false) : _signK1(PK_K1, d);
-            daAuxs[i] = "";
-            rolling = atts[i].stateHead;
+            bytes32 dig = _attDigest(atts[i]);
+            sigs[i] = isR1 ? _signP256(pk, dig, false) : _signK1(pk, dig);
+            auxs[i] = "";
+            prev = atts[i].stateHead;
         }
-
-        bytes memory callData = abi.encodeCall(desta.anchorEpochBatch, (atts, initHead, sigs, daAuxs));
-        uint256 l1Gas = _measureIsolatedL1TxGas(address(desta), callData);
-        (uint256 eip2028, ) = _intrinsicGas(callData);
-        uint256 intrinsic = 21_000 + eip2028;
-        uint256 execPart = l1Gas > intrinsic ? l1Gas - intrinsic : 0;
-
-        console2.log(
-            string.concat(
-                "BENCH | ", label,
-                " | L1_tx_gas=", vm.toString(l1Gas),
-                " | per_ep=", vm.toString(l1Gas / m),
-                " | exec_part=", vm.toString(execPart),
-                " | cdBytes=", vm.toString(callData.length)
-            )
-        );
+        return abi.encodeCall(DESTA.anchorEpochBatch, (atts, h0, sigs, auxs));
     }
 
-    function _logTx(string memory label, address target, bytes memory callData) internal {
-        uint256 l1Gas = _measureIsolatedL1TxGas(target, callData);
-        (uint256 eip2028, ) = _intrinsicGas(callData);
-        uint256 intrinsic = 21_000 + eip2028;
-        uint256 execPart = l1Gas > intrinsic ? l1Gas - intrinsic : 0;
-
-        console2.log(
-            string.concat(
-                "BENCH | ", label,
-                " | L1_tx_gas=", vm.toString(l1Gas),
-                " | exec_part=", vm.toString(execPart),
-                " | cdBytes=", vm.toString(callData.length)
-            )
-        );
-    }
-
-    /// @dev Measures exact revm isolated L1 transaction gas (21k + EIP-2028/7623 + cold EIP-2929 + exec).
-    function _measureIsolatedL1TxGas(address target, bytes memory callData)
-        internal
-        returns (uint256 l1TxGas)
-    {
-        require(target.code.length > 0, "no code");
-        bool ok;
-        uint256 gBefore;
-        uint256 gAfter;
-        assembly ("memory-safe") {
-            let ptr := add(callData, 0x20)
-            let len := mload(callData)
-            gBefore := gas()
-            ok := call(gas(), target, 0, ptr, len, 0, 0)
-            gAfter := gas()
-        }
-        require(ok, "bench call reverted");
-        uint256 raw = gBefore - gAfter;
-        l1TxGas = raw > 114 ? raw - 114 : raw;
-    }
-
-    /// @dev Measures pure/view internal STATICCALL execution gas without 21k/calldata overhead.
-    function _measureStaticGas(address target, bytes memory callData)
-        internal
-        view
-        returns (uint256 execGas)
-    {
-        require(target.code.length > 0, "no code");
-        bool ok;
-        uint256 gBefore;
-        uint256 gAfter;
-        assembly ("memory-safe") {
-            let ptr := add(callData, 0x20)
-            let len := mload(callData)
-            gBefore := gas()
-            ok := staticcall(gas(), target, ptr, len, 0, 0)
-            gAfter := gas()
-        }
-        require(ok, "static bench reverted");
-        uint256 raw = gBefore - gAfter;
-        execGas = raw > 114 ? raw - 114 : raw;
-    }
-
-    function _intrinsicGas(bytes memory data)
-        internal
-        pure
-        returns (uint256 eip2028, uint256 eip7623Floor)
-    {
-        uint256 z = 0;
-        uint256 nz = 0;
-        uint256 len = data.length;
-        for (uint256 i = 0; i < len; ) {
-            if (data[i] == 0) {
-                unchecked { ++z; }
-            } else {
-                unchecked { ++nz; }
-            }
-            unchecked { ++i; }
-        }
-        eip2028 = 4 * z + 16 * nz;
-        eip7623Floor = 21_000 + 10 * (z + 4 * nz);
+    function _regR1(
+        uint256 pk,
+        uint8 log2Window,
+        bool rehashSha256,
+        bytes32 salt,
+        address admin
+    ) internal returns (bytes32) {
+        (uint256 qx, uint256 qy) = vm.publicKeyP256(pk);
+        return desta.registerDevice(0x02, log2Window, rehashSha256, abi.encodePacked(qx, qy), salt, admin);
     }
 
     function _genesisHead(bytes32 devId) internal view returns (bytes32) {
@@ -454,75 +537,82 @@ contract DESTABench is Test {
         bytes32 merkleRoot,
         bytes32 bitmaskHash,
         uint32 gapCount,
+        uint32 excursionCount,
         uint8 daMode,
         bytes32 daCommitment
     ) internal pure returns (IDESTA.EpochAttestation memory att) {
-        bytes32 head = keccak256(abi.encodePacked(prevHead, epoch, merkleRoot, bitmaskHash));
+        bytes32 h = keccak256(
+            abi.encodePacked(prevHead, epoch, merkleRoot, bitmaskHash, excursionCount)
+        );
         att = IDESTA.EpochAttestation({
-            deviceId: devId,
-            epoch: epoch,
-            stateHead: head,
-            merkleRoot: merkleRoot,
-            bitmaskHash: bitmaskHash,
-            gapCount: gapCount,
-            daMode: daMode,
-            daCommitment: daCommitment
+            deviceId:       devId,
+            epoch:          epoch,
+            stateHead:      h,
+            merkleRoot:     merkleRoot,
+            bitmaskHash:    bitmaskHash,
+            gapCount:       gapCount,
+            excursionCount: excursionCount,
+            daMode:         daMode,
+            daCommitment:   daCommitment
         });
     }
 
     function _attDigest(IDESTA.EpochAttestation memory att) internal view returns (bytes32) {
         bytes32 structHash = keccak256(
             abi.encode(
-                attTypeHash,
+                cachedEpTypehash,
                 att.deviceId,
                 att.epoch,
                 att.stateHead,
                 att.merkleRoot,
                 att.bitmaskHash,
                 att.gapCount,
+                att.excursionCount,
                 att.daMode,
                 att.daCommitment
             )
         );
-        return keccak256(abi.encodePacked(bytes2(0x1901), domSep, structHash));
-    }
-
-    function _signK1(uint256 pk, bytes32 digest) internal pure returns (bytes memory) {
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
-        if (uint256(s) > K1_HALF_N) {
-            s = bytes32(K1_N - uint256(s));
-            v = v == 27 ? 28 : 27;
-        }
-        return abi.encodePacked(r, s, v);
+        return keccak256(abi.encodePacked("\x19\x01", cachedDomSep, structHash));
     }
 
     function _signP256(uint256 pk, bytes32 digest, bool rehashSha256) internal pure returns (bytes memory) {
         bytes32 m = rehashSha256 ? sha256(abi.encodePacked(digest)) : digest;
         (bytes32 r, bytes32 s) = vm.signP256(pk, m);
-        if (uint256(s) > R1_HALF_N) {
-            s = bytes32(R1_N - uint256(s));
-        }
+        uint256 sNum = uint256(s);
+        if (sNum > R1_HALF_N) s = bytes32(R1_N - sNum);
         return abi.encodePacked(r, s);
     }
 
-    function _foldProof(bytes32 leaf, uint16 slot, bytes32[] memory proof) internal pure returns (bytes32 h) {
-        h = leaf;
-        uint256 idx = slot;
-        for (uint256 i = 0; i < proof.length; i++) {
-            if ((idx & 1) == 0) {
-                h = keccak256(abi.encodePacked(uint8(0x01), h, proof[i]));
-            } else {
-                h = keccak256(abi.encodePacked(uint8(0x01), proof[i], h));
-            }
-            idx >>= 1;
+    function _signK1(uint256 pk, bytes32 digest) internal pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        uint256 sNum = uint256(s);
+        if (sNum > K1_HALF_N) {
+            s = bytes32(K1_N - sNum);
+            v = v == 27 ? 28 : 27;
         }
+        return abi.encodePacked(r, s, v);
     }
 
-    function _makeEasAtt(bytes memory data) internal view returns (DESTAEASResolver.Attestation memory a) {
+    function _easAtt(bytes memory data) internal view returns (Attestation memory a) {
         a.uid = keccak256(data);
-        a.schema = keccak256("DESTA-SCHEMA-V1");
+        a.schema = SCHEMA_UID;
         a.time = uint64(block.timestamp);
         a.revocable = true;
+        a.attester = address(this);
         a.data = data;
+    }
+
+    function _sortGwKeys() internal {
+        uint256[3] memory ks = [gwPk1, gwPk2, gwPk3];
+        for (uint256 i; i < 3; ++i) {
+            for (uint256 j = i + 1; j < 3; ++j) {
+                if (vm.addr(ks[i]) > vm.addr(ks[j])) {
+                    (ks[i], ks[j]) = (ks[j], ks[i]);
+                }
+            }
+        }
+        gwPk1 = ks[0];
+        gwPk2 = ks[1];
+        gwPk3 = ks[2];
     }
 }

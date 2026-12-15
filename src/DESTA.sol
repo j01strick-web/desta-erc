@@ -1,107 +1,89 @@
 // SPDX-License-Identifier: CC0-1.0
 pragma solidity ^0.8.31;
 
-import {IDESTA} from "./interfaces/IDESTA.sol";
+import {IDESTA, IDESTASlashHook} from "./interfaces/IDESTA.sol";
 
-/// @title DESTA — Reference EVM Verifier Registry
-/// @notice Curve-agile, O(1)-storage, gap-evident hardware telemetry attestation registry.
+/// @title DESTA — Deterministic Edge-State and Hardware Telemetry Attestation Registry
+/// @notice Reference post-Fusaka (`EIP-7951` `0x100`) implementation of `IDESTA`.
 contract DESTA is IDESTA {
     // =========================================================================
-    // Cryptographic & Protocol Constants
+    // Protocol Constants & EIP-712 Typehashes
     // =========================================================================
 
-    /// @dev secp256k1 canonical low-s upper bound: floor(n_k / 2)
-    uint256 internal constant K1_HALF_N =
-        0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
-
-    /// @dev NIST P-256 (secp256r1) field prime p_r, subgroup order n_r, half-order, and curve b_r
-    uint256 internal constant R1_P =
-        0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff;
-    uint256 internal constant R1_N =
-        0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551;
-    uint256 internal constant R1_HALF_N =
-        0x7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8;
-    uint256 internal constant R1_B =
-        0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b;
-
-    /// @dev Signature scheme identifiers
     uint8 public constant ALG_SECP256K1 = 0x01;
     uint8 public constant ALG_SECP256R1 = 0x02;
     uint8 public constant ALG_ERC1271   = 0x03;
 
-    /// @dev Data-availability mode identifiers
-    uint8 public constant DA_NONE       = 0x00;
-    uint8 public constant DA_CALLDATA   = 0x01;
-    uint8 public constant DA_CIDV1      = 0x02;
-    uint8 public constant DA_EIP4844    = 0x03;
+    uint8 public constant DA_NONE     = 0x00;
+    uint8 public constant DA_CALLDATA = 0x01;
+    uint8 public constant DA_CIDV1    = 0x02;
+    uint8 public constant DA_EIP4844  = 0x03;
 
-    /// @dev cfg bitmasks (bits [0..31] of _packedState)
+    uint8 public constant FRAUD_EQUIVOCATION     = 0x01;
+    uint8 public constant FRAUD_BITMASK_POPCOUNT = 0x02;
+    uint8 public constant FRAUD_BITMASK_TAG      = 0x03;
+
     uint32 internal constant FLAG_REHASH_SHA256 = 0x01;
     uint32 internal constant FLAG_ACTIVE        = 0x02;
     uint32 internal constant FLAG_ROTATED       = 0x04;
     uint32 internal constant FLAG_SLASHED       = 0x08;
 
-    /// @dev ERC-1271 magic return value & bounded staticcall gas stipend
-    bytes4  internal constant ERC1271_MAGIC   = 0x1626ba7e;
-    uint256 internal constant ERC1271_GAS_CAP = 100_000;
-
-    /// @dev Maximum epoch window exponent d (N = 2^16 = 65,536)
     uint8 internal constant MAX_LOG2_WINDOW = 16;
+    uint8 internal constant MAX_ROTATIONS   = 64;
 
-    // =========================================================================
-    // EIP-712 Typehashes & Cached Domain Separator
-    // =========================================================================
+    bytes4 internal constant ERC1271_MAGIC = 0x1626ba7e;
 
-    bytes32 internal constant EIP712_DOMAIN_TYPEHASH = keccak256(
-        "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
-    );
+    // Curve parameters: secp256k1 & NIST P-256 (secp256r1, FIPS 186-5 / SP 800-186)
+    uint256 internal constant K1_HALF_N =
+        0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
+
+    uint256 internal constant R1_P =
+        0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff;
+    uint256 internal constant R1_B =
+        0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b;
+    uint256 internal constant R1_N =
+        0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551;
+    uint256 internal constant R1_HALF_N =
+        0x7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8;
+
+    bytes32 internal constant EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 internal constant NAME_HASH    = keccak256("DESTA");
     bytes32 internal constant VERSION_HASH = keccak256("1");
 
     bytes32 public constant EPOCH_ATTESTATION_TYPEHASH = keccak256(
         "EpochAttestation(bytes32 deviceId,uint64 epoch,bytes32 stateHead,bytes32 merkleRoot,"
-        "bytes32 bitmaskHash,uint32 gapCount,uint8 daMode,bytes32 daCommitment)"
+        "bytes32 bitmaskHash,uint32 gapCount,uint32 excursionCount,uint8 daMode,bytes32 daCommitment)"
     );
+    bytes32 public constant KEY_ROTATION_TYPEHASH =
+        keccak256("KeyRotation(bytes32 oldDeviceId,bytes32 newDeviceId,uint64 rotationEpoch)");
+    bytes32 public constant DEVICE_REVOCATION_TYPEHASH =
+        keccak256("DeviceRevocation(bytes32 deviceId,uint8 reasonCode,uint64 finalEpoch)");
 
-    bytes32 public constant KEY_ROTATION_TYPEHASH = keccak256(
-        "KeyRotation(bytes32 oldDeviceId,bytes32 newDeviceId,uint64 rotationEpoch)"
-    );
-
-    bytes32 public constant DEVICE_REVOCATION_TYPEHASH = keccak256(
-        "DeviceRevocation(bytes32 deviceId,uint8 reasonCode,uint64 finalEpoch)"
-    );
-
-    uint256 internal immutable _CACHED_CHAIN_ID;
-    bytes32 internal immutable _CACHED_DOMAIN_SEPARATOR;
+    uint256 internal immutable _cachedChainId;
+    bytes32 internal immutable _cachedDomainSeparator;
 
     // =========================================================================
-    // Storage Layout (O(1) Mutable Word per Device + Immutable Key Bindings)
+    // Persistent Registry Storage (Strictly O(1) Mutable Word per Device)
     // =========================================================================
 
-    /// @dev Single 256-bit packed slot: [head96 (96b) | epoch (64b) | cumulativeGaps (64b) | cfg (32b)]
-    mapping(bytes32 deviceId => uint256 packed) internal _packedState;
-
-    /// @dev Immutable key bindings (isolated from hot continuity slot)
-    mapping(bytes32 deviceId => address keyOrGateway) internal _keyAddr;
-    mapping(bytes32 deviceId => uint256 qx) internal _p256Qx;
-    mapping(bytes32 deviceId => uint256 qy) internal _p256Qy;
-    mapping(bytes32 deviceId => address admin) internal _admin;
-
-    /// @dev Rotation lineage pointers (gap-preserving key lifecycle & slashing propagation)
-    mapping(bytes32 deviceId => bytes32 prevId) internal _predecessorOf;
-    mapping(bytes32 deviceId => bytes32 nextId) internal _successorOf;
-
-    // =========================================================================
-    // Constructor
-    // =========================================================================
+    mapping(bytes32 => uint256) internal _packedState;
+    mapping(bytes32 => address) internal _keyAddr;        // alg 0x01 EOA or alg 0x03 ERC-1271 contract
+    mapping(bytes32 => uint256) internal _p256Qx;         // alg 0x02 affine X
+    mapping(bytes32 => uint256) internal _p256Qy;         // alg 0x02 affine Y
+    mapping(bytes32 => address) internal _admin;          // admin EOA or IDESTASlashHook staking vault
+    mapping(bytes32 => bytes32) internal _rootOf;         // O(1) canonical genesis lineage root
+    mapping(bytes32 => bytes32) internal _predecessor;    // newId => oldId
+    mapping(bytes32 => bytes32) internal _successor;      // oldId => newId
+    mapping(bytes32 => bool)    internal _registeredKeys; // keccak256(alg || pkEncoded) uniqueness guard
 
     constructor() {
-        _CACHED_CHAIN_ID = block.chainid;
-        _CACHED_DOMAIN_SEPARATOR = _buildDomainSeparator();
+        _cachedChainId = block.chainid;
+        _cachedDomainSeparator = _buildDomainSeparator(block.chainid);
     }
 
     // =========================================================================
-    // Device Registration & Lifecycle
+    // Lifecycle & State-Transition Entry Points
     // =========================================================================
 
     /// @inheritdoc IDESTA
@@ -118,12 +100,14 @@ contract DESTA is IDESTA {
         deviceId = _deriveDeviceId(alg, pkEncoded, salt);
         if (_packedState[deviceId] != 0) revert DeviceAlreadyRegistered(deviceId);
 
-        _storeValidatedKey(deviceId, alg, pkEncoded);
+        _validateAndStoreKey(deviceId, alg, pkEncoded);
         _admin[deviceId] = admin;
+        _rootOf[deviceId] = deviceId;
 
         bytes32 h0 = keccak256(abi.encodePacked("DESTA_V1", block.chainid, address(this), deviceId));
-        uint32 cfg = _packCfg(alg, log2Window, rehashSha256, FLAG_ACTIVE);
-        _packedState[deviceId] = _packState(bytes12(h0), 0, 0, cfg);
+        uint32 cfg = _buildCfg(alg, log2Window, rehashSha256, 0);
+
+        _packedState[deviceId] = _packState(bytes12(h0), 0, 0, 0, cfg);
 
         emit DeviceRegistered(deviceId, alg, log2Window, pkEncoded, admin);
     }
@@ -139,34 +123,52 @@ contract DESTA is IDESTA {
         uint256 packed = _packedState[deviceId];
         if (packed == 0) revert DeviceUnknown(deviceId);
 
-        (bytes12 head96, uint64 curEpoch, uint64 curGaps, uint32 cfg) = _unpackState(packed);
+        uint32 cfg = uint32(packed);
         if ((cfg & FLAG_ACTIVE) == 0) revert DeviceInactive(deviceId);
 
-        uint64 expectedEpoch = curEpoch + 1;
+        uint64 prevEpoch = uint64((packed >> 120) & 0xFFFFFFFFFF);
+        uint64 expectedEpoch = prevEpoch + 1;
         if (att.epoch != expectedEpoch) revert InvalidEpochSequence(expectedEpoch, att.epoch);
 
-        uint32 windowSize = uint32(1) << ((cfg >> 8) & 0x1f);
+        uint32 windowSize = uint32(1) << ((cfg >> 8) & 0x1F);
         if (att.gapCount > windowSize) revert InvalidGapCount(att.gapCount, windowSize);
+        uint32 presentCount = windowSize - att.gapCount;
+        if (att.excursionCount > presentCount) {
+            revert InvalidExcursionCount(att.excursionCount, presentCount);
+        }
 
+        bytes12 head96 = bytes12(bytes32(packed));
         bytes12 providedHead96 = bytes12(prevStateHead);
         if (providedHead96 != head96) revert InvalidChainLink(head96, providedHead96);
 
         bytes32 recomputedHead = keccak256(
-            abi.encodePacked(prevStateHead, att.epoch, att.merkleRoot, att.bitmaskHash)
+            abi.encodePacked(
+                prevStateHead,
+                att.epoch,
+                att.merkleRoot,
+                att.bitmaskHash,
+                att.excursionCount
+            )
         );
-        if (recomputedHead != att.stateHead) {
-            revert InvalidStateHead(recomputedHead, att.stateHead);
-        }
+        if (recomputedHead != att.stateHead) revert InvalidStateHead(recomputedHead, att.stateHead);
 
-        bytes32 digest = _toTypedDataHash(_hashEpochAttestation(att));
+        bytes32 resolvedDa = _resolveDA(att.daMode, att.daCommitment, daAux);
+
+        bytes32 digest = _hashTypedData(_structHash(att));
         if (!_verifySig(deviceId, cfg, digest, sig)) {
             revert InvalidSignature(deviceId, uint8(cfg >> 16));
         }
 
-        bytes32 resolvedDaPtr = _resolveDA(att.daMode, att.daCommitment, daAux);
+        uint48 newGaps = uint48((packed >> 72) & 0xFFFFFFFFFFFF) + uint48(att.gapCount);
+        uint40 newExcur = uint40((packed >> 32) & 0xFFFFFFFFFF) + uint40(att.excursionCount);
 
-        uint64 newGaps = curGaps + att.gapCount;
-        _packedState[deviceId] = _packState(bytes12(recomputedHead), expectedEpoch, newGaps, cfg);
+        _packedState[deviceId] = _packState(
+            bytes12(recomputedHead),
+            uint40(expectedEpoch),
+            newGaps,
+            newExcur,
+            cfg
+        );
 
         emit EpochAnchored(
             deviceId,
@@ -175,8 +177,9 @@ contract DESTA is IDESTA {
             att.merkleRoot,
             att.bitmaskHash,
             att.gapCount,
+            att.excursionCount,
             att.daMode,
-            resolvedDaPtr
+            resolvedDa
         );
     }
 
@@ -187,52 +190,63 @@ contract DESTA is IDESTA {
         bytes[] calldata sigs,
         bytes[] calldata daAuxs
     ) external {
-        uint256 len = atts.length;
-        if (len == 0) revert EmptyBatch();
-        if (sigs.length != len || daAuxs.length != len) revert ArrayLengthMismatch();
+        uint256 m = atts.length;
+        if (m == 0) revert EmptyBatch();
+        if (sigs.length != m || daAuxs.length != m) revert ArrayLengthMismatch();
 
         bytes32 deviceId = atts[0].deviceId;
         uint256 packed = _packedState[deviceId];
         if (packed == 0) revert DeviceUnknown(deviceId);
 
-        (bytes12 head96, uint64 curEpoch, uint64 curGaps, uint32 cfg) = _unpackState(packed);
+        uint32 cfg = uint32(packed);
         if ((cfg & FLAG_ACTIVE) == 0) revert DeviceInactive(deviceId);
 
+        bytes12 head96 = bytes12(bytes32(packed));
         bytes12 providedInit96 = bytes12(initialPrevHead);
         if (providedInit96 != head96) revert InvalidChainLink(head96, providedInit96);
 
-        uint32 windowSize = uint32(1) << ((cfg >> 8) & 0x1f);
+        uint64 curEpoch = uint64((packed >> 120) & 0xFFFFFFFFFF);
+        uint48 cumGaps  = uint48((packed >> 72) & 0xFFFFFFFFFFFF);
+        uint40 cumExcur = uint40((packed >> 32) & 0xFFFFFFFFFF);
+        uint32 windowSize = uint32(1) << ((cfg >> 8) & 0x1F);
+        bytes32 runningHead = initialPrevHead;
         bytes32 domSep = domainSeparator();
-        bytes32 rollingPrev = initialPrevHead;
 
-        for (uint256 i = 0; i < len; ) {
+        for (uint256 i; i < m; ++i) {
             EpochAttestation calldata att = atts[i];
             if (att.deviceId != deviceId) revert DeviceUnknown(att.deviceId);
 
-            unchecked {
-                curEpoch += 1;
-            }
+            ++curEpoch;
             if (att.epoch != curEpoch) revert InvalidEpochSequence(curEpoch, att.epoch);
             if (att.gapCount > windowSize) revert InvalidGapCount(att.gapCount, windowSize);
+            uint32 presentCount = windowSize - att.gapCount;
+            if (att.excursionCount > presentCount) {
+                revert InvalidExcursionCount(att.excursionCount, presentCount);
+            }
 
             bytes32 recomputedHead = keccak256(
-                abi.encodePacked(rollingPrev, att.epoch, att.merkleRoot, att.bitmaskHash)
+                abi.encodePacked(
+                    runningHead,
+                    curEpoch,
+                    att.merkleRoot,
+                    att.bitmaskHash,
+                    att.excursionCount
+                )
             );
             if (recomputedHead != att.stateHead) {
                 revert InvalidStateHead(recomputedHead, att.stateHead);
             }
 
-            bytes32 digest = keccak256(
-                abi.encodePacked(bytes2(0x1901), domSep, _hashEpochAttestation(att))
-            );
+            bytes32 resolvedDa = _resolveDA(att.daMode, att.daCommitment, daAuxs[i]);
+
+            bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domSep, _structHash(att)));
             if (!_verifySig(deviceId, cfg, digest, sigs[i])) {
                 revert InvalidSignature(deviceId, uint8(cfg >> 16));
             }
 
-            bytes32 resolvedDaPtr = _resolveDA(att.daMode, att.daCommitment, daAuxs[i]);
-
-            rollingPrev = recomputedHead;
-            curGaps += att.gapCount;
+            runningHead = recomputedHead;
+            cumGaps  += uint48(att.gapCount);
+            cumExcur += uint40(att.excursionCount);
 
             emit EpochAnchored(
                 deviceId,
@@ -241,22 +255,20 @@ contract DESTA is IDESTA {
                 att.merkleRoot,
                 att.bitmaskHash,
                 att.gapCount,
+                att.excursionCount,
                 att.daMode,
-                resolvedDaPtr
+                resolvedDa
             );
-
-            unchecked {
-                ++i;
-            }
         }
 
-        // Single amortized SSTORE for the entire backlog
-        _packedState[deviceId] = _packState(bytes12(rollingPrev), curEpoch, curGaps, cfg);
+        _packedState[deviceId] = _packState(
+            bytes12(runningHead),
+            uint40(curEpoch),
+            cumGaps,
+            cumExcur,
+            cfg
+        );
     }
-
-    // =========================================================================
-    // Stateless Fraud-Proof Challenges (Equivocation & Bitmask Inconsistency)
-    // =========================================================================
 
     /// @inheritdoc IDESTA
     function challengeEquivocation(
@@ -265,31 +277,30 @@ contract DESTA is IDESTA {
         EpochAttestation calldata attB,
         bytes calldata sigB
     ) external {
-        bytes32 deviceId = attA.deviceId;
-        if (attB.deviceId != deviceId || attA.epoch == 0 || attA.epoch != attB.epoch) {
-            revert FraudProofInvalid();
-        }
+        if (attA.epoch == 0 || attA.epoch != attB.epoch) revert FraudProofInvalid();
 
-        uint256 packed = _packedState[deviceId];
-        if (packed == 0) revert DeviceUnknown(deviceId);
+        bytes32 idA = attA.deviceId;
+        bytes32 idB = attB.deviceId;
+        uint256 packedA = _packedState[idA];
+        uint256 packedB = _packedState[idB];
+        if (packedA == 0) revert DeviceUnknown(idA);
+        if (packedB == 0) revert DeviceUnknown(idB);
 
-        (, , , uint32 cfg) = _unpackState(packed);
-        if ((cfg & FLAG_SLASHED) != 0) revert FraudProofInvalid();
+        bytes32 rootId = _rootOf[idA];
+        if (rootId == bytes32(0) || rootId != _rootOf[idB]) revert FraudProofInvalid();
 
-        bytes32 xiA = _hashEpochAttestation(attA);
-        bytes32 xiB = _hashEpochAttestation(attB);
-        // Benign re-signing of identical payload with a fresh ECDSA nonce cannot slash
-        if (xiA == xiB) revert FraudProofInvalid();
+        bytes32 xiA = _structHash(attA);
+        bytes32 xiB = _structHash(attB);
+        if (idA == idB && xiA == xiB) revert FraudProofInvalid();
 
         bytes32 domSep = domainSeparator();
-        bytes32 digestA = keccak256(abi.encodePacked(bytes2(0x1901), domSep, xiA));
-        bytes32 digestB = keccak256(abi.encodePacked(bytes2(0x1901), domSep, xiB));
+        bytes32 digA = keccak256(abi.encodePacked("\x19\x01", domSep, xiA));
+        bytes32 digB = keccak256(abi.encodePacked("\x19\x01", domSep, xiB));
 
-        if (!_verifySig(deviceId, cfg, digestA, sigA) || !_verifySig(deviceId, cfg, digestB, sigB)) {
-            revert FraudProofInvalid();
-        }
+        if (!_verifySig(idA, uint32(packedA), digA, sigA)) revert FraudProofInvalid();
+        if (!_verifySig(idB, uint32(packedB), digB, sigB)) revert FraudProofInvalid();
 
-        _slashDevice(deviceId, attA.epoch, 0x01);
+        _slashLineage(rootId, idA, attA.epoch, FRAUD_EQUIVOCATION);
     }
 
     /// @inheritdoc IDESTA
@@ -304,69 +315,61 @@ contract DESTA is IDESTA {
         bytes32 deviceId = att.deviceId;
         uint256 packed = _packedState[deviceId];
         if (packed == 0) revert DeviceUnknown(deviceId);
+        if (att.epoch == 0) revert FraudProofInvalid();
 
-        (, , , uint32 cfg) = _unpackState(packed);
-        if ((cfg & FLAG_SLASHED) != 0) revert FraudProofInvalid();
+        uint32 cfg = uint32(packed);
+        bytes32 digest = _hashTypedData(_structHash(att));
+        if (!_verifySig(deviceId, cfg, digest, sig)) revert FraudProofInvalid();
 
-        bytes32 digest = _toTypedDataHash(_hashEpochAttestation(att));
-        if (!_verifySig(deviceId, cfg, digest, sig)) {
-            revert FraudProofInvalid();
-        }
+        uint8 d = uint8((cfg >> 8) & 0x1F);
+        uint32 windowSize = uint32(1) << d;
+        if (att.gapCount > windowSize) revert FraudProofInvalid();
 
-        if (keccak256(bitmask) != att.bitmaskHash) revert FraudProofInvalid();
-
-        uint8 log2Win = uint8((cfg >> 8) & 0x1f);
-        uint32 windowSize = uint32(1) << log2Win;
         uint256 expectedLen = (uint256(windowSize) + 7) >> 3;
         if (bitmask.length != expectedLen) {
             revert InvalidBitmaskLength(expectedLen, bitmask.length);
         }
+        if (keccak256(bitmask) != att.bitmaskHash) revert FraudProofInvalid();
 
-        // Case 1: Popcount or trailing-zero-padding mismatch (fraudType = 0x02)
+        bytes32 rootId = _rootOf[deviceId];
+
         if (leafData.length == 0) {
-            bool badPadding = false;
+            bool paddingInvalid = false;
             if (windowSize < 8) {
-                uint8 padMask = uint8((1 << (8 - windowSize)) - 1);
-                badPadding = (uint8(bitmask[0]) & padMask) != 0;
+                uint8 padMask = uint8((uint256(1) << (8 - windowSize)) - 1);
+                if ((uint8(bitmask[0]) & padMask) != 0) {
+                    paddingInvalid = true;
+                }
             }
-            uint32 presentCount = _popcountBitmask(bitmask, windowSize);
-            if (!badPadding && (windowSize - presentCount) == att.gapCount) {
+            uint256 ones = _popcountSWAR(bitmask);
+            if (!paddingInvalid && ones <= windowSize && (windowSize - ones) == att.gapCount) {
                 revert FraudProofInvalid();
             }
-            _slashDevice(deviceId, att.epoch, 0x02);
+            _slashLineage(rootId, deviceId, att.epoch, FRAUD_BITMASK_POPCOUNT);
             return;
         }
 
-        // Case 2: Merkle leaf tag contradicts B_e[slotIdx] (fraudType = 0x03)
-        if (slotIdx >= windowSize || proof.length != log2Win) revert FraudProofInvalid();
+        if (slotIdx >= windowSize || proof.length != d) revert FraudProofInvalid();
+        bool bitPresent = ((uint8(bitmask[slotIdx >> 3]) >> (7 - (slotIdx & 7))) & 1) == 1;
 
-        uint8 bitVal = (uint8(bitmask[slotIdx >> 3]) >> (7 - (slotIdx & 7))) & 1;
-
-        if (leafData.length == 48) {
-            // Valid 0x00 present leaf where bitmask claims GAP (0)
-            if (bitVal != 0) revert FraudProofInvalid();
+        bytes32 leafHash;
+        if (!bitPresent && leafData.length == 48) {
             bytes16 salt = bytes16(leafData[0:16]);
             bytes32 sampleHash = bytes32(leafData[16:48]);
-            if (!_verifySampleInclusion(att.merkleRoot, att.epoch, slotIdx, salt, sampleHash, proof)) {
-                revert FraudProofInvalid();
-            }
-        } else if (leafData.length == 1) {
-            // Valid 0x02 gap sentinel where bitmask claims PRESENT (1)
-            if (bitVal != 1) revert FraudProofInvalid();
+            leafHash = keccak256(abi.encodePacked(uint8(0x00), att.epoch, slotIdx, salt, sampleHash));
+        } else if (bitPresent && leafData.length == 1) {
             uint8 reasonCode = uint8(leafData[0]);
-            if (!_verifyGapSentinel(att.merkleRoot, att.epoch, slotIdx, reasonCode, proof)) {
-                revert FraudProofInvalid();
-            }
+            leafHash = keccak256(abi.encodePacked(uint8(0x02), att.epoch, slotIdx, reasonCode));
         } else {
             revert FraudProofInvalid();
         }
 
-        _slashDevice(deviceId, att.epoch, 0x03);
-    }
+        if (!_verifyPositionalProof(att.merkleRoot, leafHash, slotIdx, proof)) {
+            revert FraudProofInvalid();
+        }
 
-    // =========================================================================
-    // Gap-Preserving Key Rotation & Monotone Emergency Revocation
-    // =========================================================================
+        _slashLineage(rootId, deviceId, att.epoch, FRAUD_BITMASK_TAG);
+    }
 
     /// @inheritdoc IDESTA
     function rotateDeviceKey(
@@ -380,45 +383,44 @@ contract DESTA is IDESTA {
         uint256 oldPacked = _packedState[oldDeviceId];
         if (oldPacked == 0) revert DeviceUnknown(oldDeviceId);
 
-        (bytes12 head96, uint64 rotEpoch, uint64 cumGaps, uint32 oldCfg) = _unpackState(oldPacked);
-        if ((oldCfg & FLAG_ACTIVE) == 0) revert DeviceInactive(oldDeviceId);
+        uint32 oldCfg = uint32(oldPacked);
+        if ((oldCfg & FLAG_ACTIVE) == 0 || (oldCfg & FLAG_SLASHED) != 0) {
+            revert DeviceInactive(oldDeviceId);
+        }
 
+        uint8 depth = uint8(oldCfg >> 24);
+        if (depth >= MAX_ROTATIONS) revert DeviceInactive(oldDeviceId);
+
+        uint8 log2Window = uint8((oldCfg >> 8) & 0x1F);
         newDeviceId = _deriveDeviceId(newAlg, newPkEncoded, newSalt);
         if (_packedState[newDeviceId] != 0) revert DeviceAlreadyRegistered(newDeviceId);
 
-        uint8 log2Win = uint8((oldCfg >> 8) & 0x1f);
-        uint32 newCfg = _packCfg(newAlg, log2Win, newRehashSha256, FLAG_ACTIVE);
+        _validateAndStoreKey(newDeviceId, newAlg, newPkEncoded);
 
-        // Store validated successor key prior to optional dual-sig verification (reverts atomically on failure)
-        _storeValidatedKey(newDeviceId, newAlg, newPkEncoded);
+        uint64 rotEpoch = uint64((oldPacked >> 120) & 0xFFFFFFFFFF);
+        uint32 newCfg = _buildCfg(newAlg, log2Window, newRehashSha256, depth + 1);
 
-        if (dualAuthSig.length == 0) {
-            if (msg.sender != _admin[oldDeviceId]) revert Unauthorized();
-        } else {
-            (bytes memory oldSig, bytes memory newSig) = abi.decode(dualAuthSig, (bytes, bytes));
-            bytes32 rotHash = keccak256(
-                abi.encode(KEY_ROTATION_TYPEHASH, oldDeviceId, newDeviceId, rotEpoch)
-            );
-            bytes32 digest = _toTypedDataHash(rotHash);
-            if (
-                !_verifySig(oldDeviceId, oldCfg, digest, oldSig) ||
-                !_verifySig(newDeviceId, newCfg, digest, newSig)
-            ) {
-                revert Unauthorized();
-            }
-        }
+        if (dualAuthSig.length == 0) revert Unauthorized();
+        (bytes memory oldSig, bytes memory newSig) = abi.decode(dualAuthSig, (bytes, bytes));
 
-        // Freeze outgoing device (monotone deactivation) while preserving key for historical challenges
-        uint32 retiredCfg = (oldCfg & ~FLAG_ACTIVE) | FLAG_ROTATED;
-        _packedState[oldDeviceId] = _packState(head96, rotEpoch, cumGaps, retiredCfg);
+        bytes32 rotDigest = _hashTypedData(
+            keccak256(abi.encode(KEY_ROTATION_TYPEHASH, oldDeviceId, newDeviceId, rotEpoch))
+        );
+        if (!_verifySig(oldDeviceId, oldCfg, rotDigest, oldSig)) revert Unauthorized();
+        if (!_verifySig(newDeviceId, newCfg, rotDigest, newSig)) revert Unauthorized();
 
-        // Initialize successor inheriting exact chain head, epoch counter, and cumulative gap ledger
-        _packedState[newDeviceId] = _packState(head96, rotEpoch, cumGaps, newCfg);
-        _admin[newDeviceId] = _admin[oldDeviceId];
-        _predecessorOf[newDeviceId] = oldDeviceId;
-        _successorOf[oldDeviceId] = newDeviceId;
+        uint32 frozenOldCfg = (oldCfg & ~FLAG_ACTIVE) | FLAG_ROTATED;
+        _packedState[oldDeviceId] = (oldPacked & ~uint256(0xFFFFFFFF)) | uint256(frozenOldCfg);
 
-        emit DeviceKeyRotated(oldDeviceId, newDeviceId, rotEpoch);
+        bytes32 rootId = _rootOf[oldDeviceId];
+        _rootOf[newDeviceId]      = rootId;
+        _admin[newDeviceId]       = _admin[oldDeviceId];
+        _predecessor[newDeviceId] = oldDeviceId;
+        _successor[oldDeviceId]   = newDeviceId;
+
+        _packedState[newDeviceId] = (oldPacked & ~uint256(0xFFFFFFFF)) | uint256(newCfg);
+
+        emit DeviceKeyRotated(rootId, oldDeviceId, newDeviceId, rotEpoch);
     }
 
     /// @inheritdoc IDESTA
@@ -430,21 +432,22 @@ contract DESTA is IDESTA {
         uint256 packed = _packedState[deviceId];
         if (packed == 0) revert DeviceUnknown(deviceId);
 
-        (bytes12 head96, uint64 finalEpoch, uint64 cumGaps, uint32 cfg) = _unpackState(packed);
+        uint32 cfg = uint32(packed);
         if ((cfg & FLAG_ACTIVE) == 0) revert DeviceInactive(deviceId);
+
+        uint64 finalEpoch = uint64((packed >> 120) & 0xFFFFFFFFFF);
 
         if (selfSig.length == 0) {
             if (msg.sender != _admin[deviceId]) revert Unauthorized();
         } else {
-            bytes32 revHash = keccak256(
-                abi.encode(DEVICE_REVOCATION_TYPEHASH, deviceId, reasonCode, finalEpoch)
+            bytes32 revDigest = _hashTypedData(
+                keccak256(abi.encode(DEVICE_REVOCATION_TYPEHASH, deviceId, reasonCode, finalEpoch))
             );
-            bytes32 digest = _toTypedDataHash(revHash);
-            if (!_verifySig(deviceId, cfg, digest, selfSig)) revert Unauthorized();
+            if (!_verifySig(deviceId, cfg, revDigest, selfSig)) revert Unauthorized();
         }
 
-        // Permanently clear active flag; leave (head96, finalEpoch, cumGaps) intact for auditing
-        _packedState[deviceId] = _packState(head96, finalEpoch, cumGaps, cfg & ~FLAG_ACTIVE);
+        uint32 revokedCfg = cfg & ~FLAG_ACTIVE;
+        _packedState[deviceId] = (packed & ~uint256(0xFFFFFFFF)) | uint256(revokedCfg);
 
         emit DeviceRevoked(deviceId, reasonCode, finalEpoch);
     }
@@ -455,21 +458,39 @@ contract DESTA is IDESTA {
 
     /// @inheritdoc IDESTA
     function getDeviceState(bytes32 deviceId) external view returns (PackedState memory state) {
-        (state.head96, state.epoch, state.cumulativeGaps, state.cfg) = _unpackState(
-            _packedState[deviceId]
-        );
+        uint256 packed = _packedState[deviceId];
+        state.head96               = bytes12(bytes32(packed));
+        state.epoch                = uint40((packed >> 120) & 0xFFFFFFFFFF);
+        state.cumulativeGaps       = uint48((packed >> 72) & 0xFFFFFFFFFFFF);
+        state.cumulativeExcursions = uint40((packed >> 32) & 0xFFFFFFFFFF);
+        state.cfg                  = uint32(packed);
+    }
+
+    /// @inheritdoc IDESTA
+    function rootOf(bytes32 deviceId) external view returns (bytes32) {
+        return _rootOf[deviceId];
     }
 
     /// @inheritdoc IDESTA
     function predecessorOf(bytes32 deviceId) external view returns (bytes32) {
-        return _predecessorOf[deviceId];
+        return _predecessor[deviceId];
+    }
+
+    /// @inheritdoc IDESTA
+    function successorOf(bytes32 deviceId) external view returns (bytes32) {
+        return _successor[deviceId];
+    }
+
+    /// @inheritdoc IDESTA
+    function isKeyRegistered(uint8 alg, bytes calldata pkEncoded) external view returns (bool) {
+        return _registeredKeys[keccak256(abi.encodePacked(alg, pkEncoded))];
     }
 
     /// @inheritdoc IDESTA
     function domainSeparator() public view returns (bytes32) {
-        return block.chainid == _CACHED_CHAIN_ID
-            ? _CACHED_DOMAIN_SEPARATOR
-            : _buildDomainSeparator();
+        return block.chainid == _cachedChainId
+            ? _cachedDomainSeparator
+            : _buildDomainSeparator(block.chainid);
     }
 
     /// @inheritdoc IDESTA
@@ -481,7 +502,10 @@ contract DESTA is IDESTA {
         bytes32 sampleHash,
         bytes32[] calldata proof
     ) external pure returns (bool) {
-        return _verifySampleInclusion(merkleRoot, epoch, slotIdx, salt, sampleHash, proof);
+        if (proof.length > MAX_LOG2_WINDOW) return false;
+        if (slotIdx >= (uint256(1) << proof.length)) return false;
+        bytes32 leaf = keccak256(abi.encodePacked(uint8(0x00), epoch, slotIdx, salt, sampleHash));
+        return _verifyPositionalProof(merkleRoot, leaf, slotIdx, proof);
     }
 
     /// @inheritdoc IDESTA
@@ -492,21 +516,39 @@ contract DESTA is IDESTA {
         uint8 reasonCode,
         bytes32[] calldata proof
     ) external pure returns (bool) {
-        return _verifyGapSentinel(merkleRoot, epoch, slotIdx, reasonCode, proof);
+        if (proof.length > MAX_LOG2_WINDOW) return false;
+        if (slotIdx >= (uint256(1) << proof.length)) return false;
+        bytes32 leaf = keccak256(abi.encodePacked(uint8(0x02), epoch, slotIdx, reasonCode));
+        return _verifyPositionalProof(merkleRoot, leaf, slotIdx, proof);
     }
 
     // =========================================================================
-    // Internal Cryptographic, Packing & Resolution Helpers
+    // Internal Helpers
     // =========================================================================
 
-    function _buildDomainSeparator() internal view returns (bytes32) {
+    function _buildDomainSeparator(uint256 cid) internal view returns (bytes32) {
+        return keccak256(
+            abi.encode(EIP712_DOMAIN_TYPEHASH, NAME_HASH, VERSION_HASH, cid, address(this))
+        );
+    }
+
+    function _hashTypedData(bytes32 structHash) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+    }
+
+    function _structHash(EpochAttestation calldata att) internal pure returns (bytes32) {
         return keccak256(
             abi.encode(
-                EIP712_DOMAIN_TYPEHASH,
-                NAME_HASH,
-                VERSION_HASH,
-                block.chainid,
-                address(this)
+                EPOCH_ATTESTATION_TYPEHASH,
+                att.deviceId,
+                att.epoch,
+                att.stateHead,
+                att.merkleRoot,
+                att.bitmaskHash,
+                att.gapCount,
+                att.excursionCount,
+                att.daMode,
+                att.daCommitment
             )
         );
     }
@@ -528,31 +570,44 @@ contract DESTA is IDESTA {
         );
     }
 
-    function _hashEpochAttestation(EpochAttestation calldata att) internal pure returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                EPOCH_ATTESTATION_TYPEHASH,
-                att.deviceId,
-                att.epoch,
-                att.stateHead,
-                att.merkleRoot,
-                att.bitmaskHash,
-                att.gapCount,
-                att.daMode,
-                att.daCommitment
-            )
-        );
+    function _buildCfg(
+        uint8 alg,
+        uint8 log2Window,
+        bool rehashSha256,
+        uint8 rotDepth
+    ) internal pure returns (uint32) {
+        uint32 cfg = FLAG_ACTIVE | (uint32(log2Window) << 8) | (uint32(alg) << 16) | (uint32(rotDepth) << 24);
+        if (rehashSha256) {
+            if (alg != ALG_SECP256R1) revert InvalidSchemeOrKey(alg);
+            cfg |= FLAG_REHASH_SHA256;
+        }
+        return cfg;
     }
 
-    function _toTypedDataHash(bytes32 structHash) internal view returns (bytes32) {
-        return keccak256(abi.encodePacked(bytes2(0x1901), domainSeparator(), structHash));
+    function _packState(
+        bytes12 head96,
+        uint40 epoch,
+        uint48 cumulativeGaps,
+        uint40 cumulativeExcursions,
+        uint32 cfg
+    ) internal pure returns (uint256) {
+        return (uint256(uint96(head96)) << 160)
+            | (uint256(epoch) << 120)
+            | (uint256(cumulativeGaps) << 72)
+            | (uint256(cumulativeExcursions) << 32)
+            | uint256(cfg);
     }
 
-    function _storeValidatedKey(bytes32 deviceId, uint8 alg, bytes calldata pkEncoded) internal {
+    function _validateAndStoreKey(
+        bytes32 deviceId,
+        uint8 alg,
+        bytes calldata pkEncoded
+    ) internal {
         if (alg == ALG_SECP256K1) {
             if (pkEncoded.length != 20) revert InvalidSchemeOrKey(alg);
             address signer = address(bytes20(pkEncoded));
             if (signer == address(0)) revert InvalidSchemeOrKey(alg);
+            _enforceUniqueKey(alg, pkEncoded);
             _keyAddr[deviceId] = signer;
             return;
         }
@@ -561,6 +616,7 @@ contract DESTA is IDESTA {
             uint256 qx = uint256(bytes32(pkEncoded[0:32]));
             uint256 qy = uint256(bytes32(pkEncoded[32:64]));
             if (!_isOnP256Curve(qx, qy)) revert InvalidSchemeOrKey(alg);
+            _enforceUniqueKey(alg, pkEncoded);
             _p256Qx[deviceId] = qx;
             _p256Qy[deviceId] = qy;
             return;
@@ -569,86 +625,28 @@ contract DESTA is IDESTA {
             if (pkEncoded.length != 20) revert InvalidSchemeOrKey(alg);
             address gw = address(bytes20(pkEncoded));
             if (gw == address(0) || gw.code.length == 0) revert InvalidSchemeOrKey(alg);
+            _enforceUniqueKey(alg, pkEncoded);
             _keyAddr[deviceId] = gw;
             return;
         }
         revert InvalidSchemeOrKey(alg);
     }
 
-    /// @dev Validates (qx, qy) lies on NIST P-256: y^2 == x^3 - 3x + b_r (mod p_r) and != O
+    function _enforceUniqueKey(uint8 alg, bytes calldata pkEncoded) internal {
+        bytes32 keyHash = keccak256(abi.encodePacked(alg, pkEncoded));
+        if (_registeredKeys[keyHash]) revert KeyAlreadyRegistered(keyHash);
+        _registeredKeys[keyHash] = true;
+    }
+
     function _isOnP256Curve(uint256 qx, uint256 qy) internal pure returns (bool) {
-        if (qx >= R1_P || qy >= R1_P || (qx == 0 && qy == 0)) return false;
+        if (qx >= R1_P || qy >= R1_P) return false;
+        if (qx == 0 && qy == 0) return false;
         uint256 lhs = mulmod(qy, qy, R1_P);
-        uint256 x3 = mulmod(mulmod(qx, qx, R1_P), qx, R1_P);
+        uint256 x2  = mulmod(qx, qx, R1_P);
+        uint256 x3  = mulmod(x2, qx, R1_P);
         uint256 threeX = mulmod(3, qx, R1_P);
         uint256 rhs = addmod(addmod(x3, R1_P - threeX, R1_P), R1_B, R1_P);
         return lhs == rhs;
-    }
-
-    function _verifySig(
-        bytes32 deviceId,
-        uint32 cfg,
-        bytes32 digest,
-        bytes memory sig
-    ) internal view returns (bool ok) {
-        uint8 alg = uint8(cfg >> 16);
-
-        if (alg == ALG_SECP256K1) {
-            if (sig.length != 65) return false;
-            bytes32 r;
-            bytes32 s;
-            uint8 v;
-            assembly ("memory-safe") {
-                r := mload(add(sig, 0x20))
-                s := mload(add(sig, 0x40))
-                v := byte(0, mload(add(sig, 0x60)))
-            }
-            if (r == bytes32(0) || uint256(s) == 0 || uint256(s) > K1_HALF_N) return false;
-            if (v != 27 && v != 28) return false;
-            address rec = ecrecover(digest, v, r, s);
-            return rec != address(0) && rec == _keyAddr[deviceId];
-        }
-
-        if (alg == ALG_SECP256R1) {
-            if (sig.length != 64) return false;
-            uint256 r;
-            uint256 s;
-            assembly ("memory-safe") {
-                r := mload(add(sig, 0x20))
-                s := mload(add(sig, 0x40))
-            }
-            if (r == 0 || r >= R1_N || s == 0 || s > R1_HALF_N) return false;
-
-            bytes32 m = (cfg & FLAG_REHASH_SHA256) != 0
-                ? sha256(abi.encodePacked(digest))
-                : digest;
-
-            uint256 qx = _p256Qx[deviceId];
-            uint256 qy = _p256Qy[deviceId];
-
-            assembly ("memory-safe") {
-                let p := mload(0x40)
-                mstore(p, m)
-                mstore(add(p, 0x20), r)
-                mstore(add(p, 0x40), s)
-                mstore(add(p, 0x60), qx)
-                mstore(add(p, 0x80), qy)
-                let callOk := staticcall(gas(), 0x100, p, 0xa0, p, 0x20)
-                ok := and(callOk, and(eq(returndatasize(), 0x20), eq(mload(p), 1)))
-            }
-            return ok;
-        }
-
-        if (alg == ALG_ERC1271) {
-            address gw = _keyAddr[deviceId];
-            (bool callOk, bytes memory ret) = gw.staticcall{gas: ERC1271_GAS_CAP}(
-                abi.encodeWithSelector(ERC1271_MAGIC, digest, sig)
-            );
-            return callOk && ret.length >= 32
-                && bytes4(abi.decode(ret, (bytes32))) == ERC1271_MAGIC;
-        }
-
-        return false;
     }
 
     function _resolveDA(
@@ -676,14 +674,15 @@ contract DESTA is IDESTA {
             return daCommitment;
         }
         if (daMode == DA_EIP4844) {
-            // daAux encodes uint8 blobIdx (1 byte) or uint8 blobIdx || uint32 blobOffset (5 bytes)
             if (daAux.length != 1 && daAux.length != 5) {
                 revert InvalidDACommitment(daMode, daCommitment, bytes32(0));
             }
             uint8 blobIdx = uint8(daAux[0]);
             bytes32 vB = blobhash(blobIdx);
-            if (vB == bytes32(0)) revert InvalidDACommitment(daMode, daCommitment, bytes32(0));
-            if (daCommitment != bytes32(0) && daCommitment != vB) {
+            if (vB == bytes32(0)) {
+                revert InvalidDACommitment(daMode, daCommitment, bytes32(0));
+            }
+            if (daCommitment != bytes32(0) && vB != daCommitment) {
                 revert InvalidDACommitment(daMode, daCommitment, vB);
             }
             return vB;
@@ -691,141 +690,148 @@ contract DESTA is IDESTA {
         revert InvalidDACommitment(daMode, daCommitment, bytes32(0));
     }
 
-    /// @dev Marks device slashed and propagates conviction forward across any rotated descendants
-    function _slashDevice(bytes32 deviceId, uint64 epoch, uint8 fraudType) internal {
-        bytes32 cur = deviceId;
-        while (cur != bytes32(0)) {
-            uint256 packed = _packedState[cur];
-            (bytes12 h96, uint64 ep, uint64 gaps, uint32 c) = _unpackState(packed);
-            if ((c & FLAG_SLASHED) == 0) {
-                uint32 slashedCfg = (c & ~FLAG_ACTIVE) | FLAG_SLASHED;
-                _packedState[cur] = _packState(h96, ep, gaps, slashedCfg);
-                emit DeviceSlashed(cur, epoch, fraudType, msg.sender);
+    function _verifySig(
+        bytes32 devId,
+        uint32 cfg,
+        bytes32 digest,
+        bytes memory sig
+    ) internal view returns (bool ok) {
+        uint8 alg = uint8(cfg >> 16);
+        if (alg == ALG_SECP256K1) {
+            if (sig.length != 65) return false;
+            bytes32 r;
+            bytes32 s;
+            uint8 v;
+            assembly ("memory-safe") {
+                r := mload(add(sig, 0x20))
+                s := mload(add(sig, 0x40))
+                v := byte(0, mload(add(sig, 0x60)))
             }
-            cur = _successorOf[cur];
+            if (r == bytes32(0) || uint256(s) == 0 || uint256(s) > K1_HALF_N) return false;
+            if (v != 27 && v != 28) return false;
+            address rec = ecrecover(digest, v, r, s);
+            return rec != address(0) && rec == _keyAddr[devId];
         }
+        if (alg == ALG_SECP256R1) {
+            if (sig.length != 64) return false;
+            uint256 r;
+            uint256 s;
+            assembly ("memory-safe") {
+                r := mload(add(sig, 0x20))
+                s := mload(add(sig, 0x40))
+            }
+            if (r == 0 || r >= R1_N || s == 0 || s > R1_HALF_N) return false;
+            bytes32 m = (cfg & FLAG_REHASH_SHA256) != 0
+                ? sha256(abi.encodePacked(digest))
+                : digest;
+            uint256 qx = _p256Qx[devId];
+            uint256 qy = _p256Qy[devId];
+            assembly ("memory-safe") {
+                let p := mload(0x40)
+                mstore(p, m)
+                mstore(add(p, 0x20), r)
+                mstore(add(p, 0x40), s)
+                mstore(add(p, 0x60), qx)
+                mstore(add(p, 0x80), qy)
+                let callOk := staticcall(gas(), 0x100, p, 0xa0, p, 0x20)
+                ok := and(callOk, and(eq(returndatasize(), 0x20), eq(mload(p), 1)))
+            }
+            return ok;
+        }
+        if (alg == ALG_ERC1271) {
+            address gw = _keyAddr[devId];
+            (bool callOk, bytes memory ret) = gw.staticcall{gas: 100_000}(
+                abi.encodeWithSelector(ERC1271_MAGIC, digest, sig)
+            );
+            return callOk && ret.length >= 32 && bytes4(abi.decode(ret, (bytes32))) == ERC1271_MAGIC;
+        }
+        return false;
     }
 
-    function _verifySampleInclusion(
-        bytes32 merkleRoot,
-        uint64 epoch,
-        uint16 slotIdx,
-        bytes16 salt,
-        bytes32 sampleHash,
-        bytes32[] calldata proof
-    ) internal pure returns (bool) {
-        if (proof.length > MAX_LOG2_WINDOW) return false;
-        if (uint256(slotIdx) >= (uint256(1) << proof.length)) return false;
-
-        bytes32 node = keccak256(abi.encodePacked(uint8(0x00), epoch, slotIdx, salt, sampleHash));
-        return _foldPositionalProof(node, slotIdx, proof) == merkleRoot;
-    }
-
-    function _verifyGapSentinel(
-        bytes32 merkleRoot,
-        uint64 epoch,
-        uint16 slotIdx,
-        uint8 reasonCode,
-        bytes32[] calldata proof
-    ) internal pure returns (bool) {
-        if (proof.length > MAX_LOG2_WINDOW) return false;
-        if (uint256(slotIdx) >= (uint256(1) << proof.length)) return false;
-
-        bytes32 node = keccak256(abi.encodePacked(uint8(0x02), epoch, slotIdx, reasonCode));
-        return _foldPositionalProof(node, slotIdx, proof) == merkleRoot;
-    }
-
-    function _foldPositionalProof(
+    function _verifyPositionalProof(
+        bytes32 root,
         bytes32 leaf,
         uint16 slotIdx,
         bytes32[] calldata proof
-    ) internal pure returns (bytes32 h) {
-        h = leaf;
-        uint256 idx = slotIdx;
-        uint256 len = proof.length;
-        for (uint256 i = 0; i < len; ) {
-            bytes32 sib = proof[i];
-            if ((idx & 1) == 0) {
-                h = keccak256(abi.encodePacked(uint8(0x01), h, sib));
+    ) internal pure returns (bool) {
+        bytes32 computed = leaf;
+        uint256 d = proof.length;
+        for (uint256 r; r < d; ++r) {
+            bytes32 sib = proof[r];
+            if (((slotIdx >> r) & 1) == 0) {
+                computed = keccak256(abi.encodePacked(uint8(0x01), computed, sib));
             } else {
-                h = keccak256(abi.encodePacked(uint8(0x01), sib, h));
-            }
-            idx >>= 1;
-            unchecked {
-                ++i;
+                computed = keccak256(abi.encodePacked(uint8(0x01), sib, computed));
             }
         }
+        return computed == root;
     }
 
-    /// @dev Branchless 256-bit SWAR parallel popcount across MSB-first bitmask (exact for 0..256 bits/word)
-    function _popcountBitmask(bytes calldata bitmask, uint32 windowSize)
-        internal
-        pure
-        returns (uint32 count)
-    {
+    function _popcountSWAR(bytes calldata bm) internal pure returns (uint256 ones) {
         assembly ("memory-safe") {
+            let len := bm.length
+            let ptr := bm.offset
+            let fullBytes := and(len, not(31))
             let m1  := 0x5555555555555555555555555555555555555555555555555555555555555555
             let m2  := 0x3333333333333333333333333333333333333333333333333333333333333333
             let m4  := 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
             let m8  := 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff
             let h16 := 0x0001000100010001000100010001000100010001000100010001000100010001
 
-            let base := bitmask.offset
-            switch lt(windowSize, 256)
-            case 1 {
-                let x := shr(sub(256, windowSize), calldataload(base))
+            for { let off := 0 } lt(off, fullBytes) { off := add(off, 32) } {
+                let x := calldataload(add(ptr, off))
                 x := sub(x, and(shr(1, x), m1))
                 x := add(and(x, m2), and(shr(2, x), m2))
                 x := and(add(x, shr(4, x)), m4)
-                x := and(add(x, shr(8, x)), m8)
-                count := shr(240, mul(x, h16))
+                x := add(and(x, m8), and(shr(8, x), m8))
+                ones := add(ones, shr(240, mul(x, h16)))
             }
-            default {
-                let end := add(base, bitmask.length)
-                for { let ptr := base } lt(ptr, end) { ptr := add(ptr, 32) } {
-                    let x := calldataload(ptr)
-                    x := sub(x, and(shr(1, x), m1))
-                    x := add(and(x, m2), and(shr(2, x), m2))
-                    x := and(add(x, shr(4, x)), m4)
-                    x := and(add(x, shr(8, x)), m8)
-                    count := add(count, shr(240, mul(x, h16)))
-                }
+
+            let rem := and(len, 31)
+            if rem {
+                let shiftBits := shl(3, sub(32, rem))
+                let x := shl(shiftBits, shr(shiftBits, calldataload(add(ptr, fullBytes))))
+                x := sub(x, and(shr(1, x), m1))
+                x := add(and(x, m2), and(shr(2, x), m2))
+                x := and(add(x, shr(4, x)), m4)
+                x := add(and(x, m8), and(shr(8, x), m8))
+                ones := add(ones, shr(240, mul(x, h16)))
             }
         }
     }
 
-    function _packCfg(
-        uint8 alg,
-        uint8 log2Window,
-        bool rehashSha256,
-        uint32 statusFlags
-    ) internal pure returns (uint32) {
-        return (uint32(alg) << 16)
-            | (uint32(log2Window & 0x1f) << 8)
-            | statusFlags
-            | (rehashSha256 ? FLAG_REHASH_SHA256 : 0);
-    }
-
-    function _packState(
-        bytes12 head96,
+    function _slashLineage(
+        bytes32 rootId,
+        bytes32 culpritId,
         uint64 epoch,
-        uint64 cumulativeGaps,
-        uint32 cfg
-    ) internal pure returns (uint256) {
-        return (uint256(uint96(head96)) << 160)
-            | (uint256(epoch) << 96)
-            | (uint256(cumulativeGaps) << 32)
-            | uint256(cfg);
-    }
+        uint8 fraudType
+    ) internal {
+        uint256 rootPacked = _packedState[rootId];
+        if ((uint32(rootPacked) & FLAG_SLASHED) != 0) revert DeviceInactive(culpritId);
 
-    function _unpackState(uint256 packed)
-        internal
-        pure
-        returns (bytes12 head96, uint64 epoch, uint64 cumulativeGaps, uint32 cfg)
-    {
-        head96 = bytes12(uint96(packed >> 160));
-        epoch = uint64(packed >> 96);
-        cumulativeGaps = uint64(packed >> 32);
-        cfg = uint32(packed);
+        bytes32 cur = rootId;
+        while (cur != bytes32(0)) {
+            uint256 p = _packedState[cur];
+            uint32 c = (uint32(p) & ~FLAG_ACTIVE) | FLAG_SLASHED;
+            _packedState[cur] = (p & ~uint256(0xFFFFFFFF)) | uint256(c);
+            cur = _successor[cur];
+        }
+
+        emit DeviceSlashed(rootId, culpritId, epoch, fraudType, msg.sender);
+
+        address adm = _admin[rootId];
+        if (adm.code.length > 0) {
+            (bool hookOk, ) = adm.call{gas: 150_000}(
+                abi.encodeWithSelector(
+                    IDESTASlashHook.onDeviceSlashed.selector,
+                    rootId,
+                    culpritId,
+                    epoch,
+                    fraudType,
+                    msg.sender
+                )
+            );
+            hookOk;
+        }
     }
 }
