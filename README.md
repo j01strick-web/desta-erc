@@ -30,6 +30,37 @@ DESTA guarantees gap- and excursion-evident continuity from the **sealing bounda
 
 ---
 
+## Live Cold-Storage Post-Fusaka (`osaka`) L1 Gas Benchmarks
+
+Measured via `forge test --match-contract DESTABench -vv` (`solc 0.8.31`, `evm_version = "osaka"`, `via_ir = true`, `10,000` optimizer runs, `isolate = true` with 100% cold EIP-2929 storage and exact `EIP-2028`/`EIP-7623` L1 transaction gas):
+
+| Operation (`IDESTA` / `DESTAEASResolver`) | Cold L1 Tx Gas | Exec Part | Calldata (B) | Amortized ($N{=}2048$) |
+|---|---:|---:|---:|---:|
+| `registerDevice` (`0x02 secp256r1`, unique key) | `162,284` | `138,904` | `292` | — |
+| `anchorEpoch` (`0x01 secp256k1`, DA `0x02`) | `44,671` | `18,263` | `548` | `21.81` gas/sample |
+| **`anchorEpoch` (`0x02 secp256r1`, `EIP-7951`)** | **`50,580`** | `24,288` | `516` | **`24.69` gas/sample** |
+| `anchorEpoch` (`0x02 secp256r1 + SHA-256`) | `50,952` | `24,672` | `516` | `24.87` gas/sample |
+| `anchorEpoch` (`0x02 secp256r1`, `EIP-4844` blob) | `50,407` | `24,395` | `548` | `24.61` gas/sample |
+| `anchorEpoch` (`0x03 ERC-1271` 2-of-3) | `58,382` | `30,914` | `612` | `28.50` gas/sample |
+| `anchorEpochBatch` ($m=16$, `0x02 secp256r1`) | `347,811` (`21,738`/ep) | `250,263` | `7,908` | `10.61` gas/sample |
+| **`anchorEpochBatch` ($m=64$, `0x02 secp256r1`)** | **`1,295,890`** (`20,248`/ep) | `972,934` | `30,948` | **`9.88` gas/sample** |
+| `anchorEpochBatch` ($m=64$, `0x01 secp256k1`) | `1,043,795` (`16,309`/ep) | `712,959` | `32,996` | `7.96` gas/sample |
+| `challengeEquivocation` ($2\times$ `0x02`, lineage) | `68,266` | `39,158` | `836` | — |
+| **`challengeBitmaskFraud` (SWAR, $N=2048$)** | **`62,898`** | `32,778` | `900` | **256-bit SWAR kernel** |
+| `rotateDeviceKey` (dual-sig `0x02`, `rootOf`) | `239,813` | `213,481` | `580` | — |
+| `revokeDevice` (self-signed `0x02`) | `43,291` | `20,271` | `196` | — |
+| `verifySampleInclusion` ($d=11$, internal / L1 tx) | `8,985` / `40,000` | `8,985` | `580` | `EIP-7623` floor on L1 |
+| `verifyGapSentinel` ($d=11$, internal / L1 tx) | `9,009` / `38,270` | `9,009` | `548` | `EIP-7623` floor on L1 |
+| `DESTAEASResolver.onAttest` Mode `0x01` (resolver-only) | `59,265` | `30,089` | `964` | `+8,685` bridge overhead |
+| `DESTAEASResolver.onAttest` Mode `0x02` (resolver-only) | `61,389` | `36,929` | `484` | `O(1)` `rootOf` checkpoint |
+| `Full EAS.attest + Resolver` Mode `0x01` (incl. EAS `SSTORE`) | `136,842` | `109,110` | `708` | End-to-end EAS UID write |
+| `Full EAS.attest + Resolver` Mode `0x02` (incl. EAS `SSTORE`) | `138,408` | `115,392` | `228` | End-to-end SLA UID write |
+| `DESTAEASResolver.settleFailedWindow` | `57,578` | `36,014` | `36` | Permissionless anti-dilution |
+
+**Deployed bytecode footprints:** `DESTA.sol` = `15,088` B (`3,238,862` deploy gas); `DESTAEASResolver.sol` = `6,035` B (`1,233,043` deploy gas).
+
+---
+
 ## Repository Structure
 
 ```text

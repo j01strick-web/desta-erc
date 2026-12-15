@@ -96,9 +96,11 @@ contract DESTATest is Test {
     DESTAEASResolver internal resolver;
     MockERC1271Gateway internal gateway;
     MockStakingVault internal vault;
+    uint256 internal origChainId;
 
     function setUp() public {
         vm.deal(address(this), 100 ether);
+        origChainId = block.chainid;
         desta = new DESTA();
         resolver = new DESTAEASResolver(desta, address(this), 9500, 2, 10);
 
@@ -339,11 +341,10 @@ contract DESTATest is Test {
         vm.expectRevert(abi.encodeWithSelector(IDESTA.InvalidSignature.selector, devId, uint8(0x02)));
         desta.anchorEpoch(valid1, h0, highSSig, "");
 
-        uint256 origChain = block.chainid;
         vm.chainId(999_999);
         vm.expectRevert(abi.encodeWithSelector(IDESTA.InvalidSignature.selector, devId, uint8(0x02)));
         desta.anchorEpoch(valid1, h0, lowSSig, "");
-        vm.chainId(origChain);
+        vm.chainId(origChainId);
 
         desta.anchorEpoch(valid1, h0, lowSSig, "");
         vm.expectRevert(abi.encodeWithSelector(IDESTA.InvalidEpochSequence.selector, uint64(2), uint64(1)));

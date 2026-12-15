@@ -784,8 +784,8 @@ USABLE_BLOB_BYTES = 126_976.0     # 4,096 BLS12-381 field elements * 31 usable p
 
 def da_tier_costs(
     payload_bytes: List[int],
-    base_cid_gas: float = 50_420.0,
-    base_blob_exec_gas: float = 50_295.0,
+    base_cid_gas: float = 50_580.0,
+    base_blob_exec_gas: float = 50_407.0,
 ) -> Dict[int, Dict[str, float]]:
     base_nz = 341.0
     base_z  = 175.0
@@ -820,8 +820,8 @@ def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description="DESTA 30k-epoch channel & cryptographic benchmark")
-    parser.add_argument("--base-cid-gas", type=float, default=50_420.0)
-    parser.add_argument("--base-blob-exec-gas", type=float, default=50_295.0)
+    parser.add_argument("--base-cid-gas", type=float, default=50_580.0)
+    parser.add_argument("--base-blob-exec-gas", type=float, default=50_407.0)
     parser.add_argument("--trials-per-regime", type=int, default=TRIALS_PER_REGIME)
     parser.add_argument("--out", type=str, default="")
     args = parser.parse_args()
