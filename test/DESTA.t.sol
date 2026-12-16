@@ -882,8 +882,9 @@ contract DESTATest is Test {
         IDESTA.EpochAttestation memory aPre = _buildAtt(
             devId, 2, aLate.stateHead, keccak256("r2"), keccak256("b2"), 0, 0, 0x03, vB
         );
+        bytes memory sig2 = _signP256(PK_R1, _attDigest(aPre), false);
         vm.prank(address(0xBAD));
-        desta.anchorEpoch(aPre, aLate.stateHead, _signP256(PK_R1, _attDigest(aPre), false), hex"00");
+        desta.anchorEpoch(aPre, aLate.stateHead, sig2, hex"00");
         assertEq(desta.getDeviceState(devId).epoch, 2);
     }
 
@@ -923,15 +924,15 @@ contract DESTATest is Test {
         IDESTA.EpochAttestation memory attA = _buildAtt(rootId, 1, h0, keccak256("a"), keccak256("b"), 0, 0, 0x00, bytes32(0));
         IDESTA.EpochAttestation memory attB = _buildAtt(curId,  1, h0, keccak256("a"), keccak256("b"), 0, 0, 0x00, bytes32(0));
 
+        bytes memory sigA = _signP256(0x8000, _attDigest(attA), false);
+        bytes memory sigB = _signP256(curPk,  _attDigest(attB), false);
+
         address challenger = address(0xC0DE);
         uint256 balBefore = challenger.balance;
         vm.prank(challenger);
         vm.expectEmit(true, true, false, false, address(desta));
         emit IDESTA.SlashHookFailed(rootId, address(oogVault));
-        desta.challengeEquivocation(
-            attA, _signP256(0x8000, _attDigest(attA), false),
-            attB, _signP256(curPk,  _attDigest(attB), false)
-        );
+        desta.challengeEquivocation(attA, sigA, attB, sigB);
 
         assertTrue(desta.isLineageSlashed(rootId));
         assertTrue(desta.isLineageSlashed(midId));
