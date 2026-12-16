@@ -177,10 +177,10 @@ contract DESTABench is Test {
         cachedRotTypehash = desta.KEY_ROTATION_TYPEHASH();
         cachedRevTypehash = desta.DEVICE_REVOCATION_TYPEHASH();
 
-        mockCallerResolver = new DESTAEASResolver(desta, address(this), 9900, 2, 64);
+        mockCallerResolver = new DESTAEASResolver(desta, address(this), 9900, 2, 1, 64, address(0));
 
         easRegistry     = new BenchmarkEASRegistry();
-        fullEasResolver = new DESTAEASResolver(desta, address(easRegistry), 9900, 2, 64);
+        fullEasResolver = new DESTAEASResolver(desta, address(easRegistry), 9900, 2, 1, 64, address(0));
         easRegistry.registerSchema(SCHEMA_UID, address(fullEasResolver));
 
         _sortGwKeys();
@@ -476,6 +476,35 @@ contract DESTABench is Test {
     function test_Bench_19_EASResolver_SettleFailedWindow() public {
         bytes memory cd = abi.encodeCall(DESTAEASResolver.settleFailedWindow, (idR1Settle));
         _measureAndLog("DESTAEASResolver.settleFailedWindow", address(mockCallerResolver), cd, 0);
+    }
+
+    function test_Bench_20_ChallengeEquivocation_Depth64_O1() public {
+        uint256 curPk = 0xC100;
+        bytes32 rootId = _regR1(curPk, 11, false, bytes32("b20-root"), address(this));
+        bytes32 curId = rootId;
+        for (uint256 hop = 1; hop <= 64; ++hop) {
+            uint256 nextPk = curPk + 1;
+            (uint256 qxNew, uint256 qyNew) = vm.publicKeyP256(nextPk);
+            bytes memory newPkEnc = abi.encodePacked(qxNew, qyNew);
+            bytes32 newSalt = bytes32(hop);
+            bytes32 expNewId = keccak256(
+                abi.encodePacked("DESTA_DEV_V1", block.chainid, address(desta), uint8(0x02), keccak256(newPkEnc), newSalt)
+            );
+            bytes32 rotDig = keccak256(
+                abi.encodePacked("\x19\x01", cachedDomSep, keccak256(abi.encode(cachedRotTypehash, curId, expNewId, uint64(0))))
+            );
+            bytes memory dualSig = abi.encode(_signP256(curPk, rotDig, false), _signP256(nextPk, rotDig, false));
+            curId = desta.rotateDeviceKey(curId, 0x02, false, newPkEnc, newSalt, dualSig);
+            curPk = nextPk;
+        }
+        bytes32 h0 = _genesisHead(rootId);
+        IDESTA.EpochAttestation memory attA = _buildAtt(rootId, 1, h0, keccak256("d64A"), keccak256("bmA"), 0, 0, 0x00, bytes32(0));
+        IDESTA.EpochAttestation memory attB = _buildAtt(curId,  1, h0, keccak256("d64A"), keccak256("bmA"), 0, 0, 0x00, bytes32(0));
+        bytes memory cd = abi.encodeCall(
+            DESTA.challengeEquivocation,
+            (attA, _signP256(0xC100, _attDigest(attA), false), attB, _signP256(curPk, _attDigest(attB), false))
+        );
+        _measureAndLog("challengeEquivocation (depth=64, O(1) lineage)", address(desta), cd, 0);
     }
 
     function _measureAndLog(

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.31;
 
 import {Test, console2} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {IDESTA, IDESTASlashHook} from "../src/interfaces/IDESTA.sol";
 import {DESTA} from "../src/DESTA.sol";
 import {DESTAEASResolver, Attestation} from "../src/adapters/DESTAEASResolver.sol";
@@ -60,7 +61,7 @@ contract MockStakingVault is IDESTASlashHook {
         uint64 /*epoch*/,
         uint8 /*fraudType*/,
         address challenger
-    ) external override {
+    ) external virtual override {
         if (msg.sender != desta) revert OnlyDESTA();
         ++slashEvents;
         uint256 payout = bondOf[rootId];
@@ -68,6 +69,55 @@ contract MockStakingVault is IDESTASlashHook {
             bondOf[rootId] = 0;
             (bool ok, ) = challenger.call{value: payout}("");
             require(ok, "bond payout failed");
+        }
+    }
+
+    /// @notice Pull-based fallback if the 150k-gas push callback ever ran out of gas.
+    function claimSlashedBond(bytes32 rootId) external {
+        require(IDESTA(desta).isLineageSlashed(rootId), "not slashed");
+        uint256 payout = bondOf[rootId];
+        require(payout > 0, "no bond");
+        address winner = IDESTA(desta).slashedBy(rootId);
+        bondOf[rootId] = 0;
+        (bool ok, ) = winner.call{value: payout}("");
+        require(ok, "pull payout failed");
+    }
+}
+
+/// @notice Malicious ERC-1271 gateway attempting return-bomb OOG griefing or dirty trailing bytes.
+contract MockMaliciousERC1271Gateway {
+    bool public dirtyWord;
+
+    constructor(bool _dirtyWord) {
+        dirtyWord = _dirtyWord;
+    }
+
+    function isValidSignature(bytes32, bytes calldata) external view returns (bytes4) {
+        if (dirtyWord) {
+            assembly {
+                mstore(0x00, 0x1626ba7e00000000000000000000000000000000000000000000000000000001)
+                return(0x00, 0x20)
+            }
+        }
+        assembly {
+            return(0x00, 0x28000)
+        }
+    }
+}
+
+/// @notice Staking vault whose push hook intentionally fails to test pull fallback + SlashHookFailed.
+contract MockOOGStakingVault is MockStakingVault {
+    constructor(address _desta) MockStakingVault(_desta) {}
+
+    function onDeviceSlashed(
+        bytes32,
+        bytes32,
+        uint64,
+        uint8,
+        address
+    ) external pure override {
+        assembly {
+            invalid()
         }
     }
 }
@@ -102,7 +152,7 @@ contract DESTATest is Test {
         vm.deal(address(this), 100 ether);
         origChainId = block.chainid;
         desta = new DESTA();
-        resolver = new DESTAEASResolver(desta, address(this), 9500, 2, 10);
+        resolver = new DESTAEASResolver(desta, address(this), 9500, 2, 1, 10, address(0));
 
         _sortGatewayKeys();
         gateway = new MockERC1271Gateway(vm.addr(gwPk1), vm.addr(gwPk2), vm.addr(gwPk3));
@@ -802,6 +852,145 @@ contract DESTATest is Test {
         }
     }
 
+    function test_LateBoundBlob_RelayerAuth_And_FrontRunBlocked() public {
+        bytes32 devId = _registerR1(PK_R1, 8, false, bytes32("lb-blob"), address(this));
+        bytes32 h0 = _genesisHead(devId);
+
+        bytes32 vB = bytes32(uint256(0x01) << 248 | uint256(uint248(uint256(sha256("blob-auth")))));
+        bytes32[] memory blobs = new bytes32[](1);
+        blobs[0] = vB;
+        vm.blobhashes(blobs);
+
+        IDESTA.EpochAttestation memory aLate = _buildAtt(
+            devId, 1, h0, keccak256("r1"), keccak256("b1"), 0, 0, 0x03, bytes32(0)
+        );
+        bytes memory sig1 = _signP256(PK_R1, _attDigest(aLate), false);
+
+        vm.prank(address(0xBAD));
+        vm.expectRevert(IDESTA.Unauthorized.selector);
+        desta.anchorEpoch(aLate, h0, sig1, abi.encodePacked(uint8(0), uint32(1024)));
+
+        address relayer = address(0xCAFE);
+        desta.setRelayer(devId, relayer);
+        assertEq(desta.relayerOf(devId), relayer);
+
+        vm.prank(relayer);
+        vm.expectEmit(true, true, true, true, address(desta));
+        emit IDESTA.BlobAttached(devId, 1, vB, 1024);
+        desta.anchorEpoch(aLate, h0, sig1, abi.encodePacked(uint8(0), uint32(1024)));
+
+        IDESTA.EpochAttestation memory aPre = _buildAtt(
+            devId, 2, aLate.stateHead, keccak256("r2"), keccak256("b2"), 0, 0, 0x03, vB
+        );
+        vm.prank(address(0xBAD));
+        desta.anchorEpoch(aPre, aLate.stateHead, _signP256(PK_R1, _attDigest(aPre), false), hex"00");
+        assertEq(desta.getDeviceState(devId).epoch, 2);
+    }
+
+    function test_ERC1271_ReturnBomb_And_DirtyWord_Rejected() public {
+        MockMaliciousERC1271Gateway bombGw = new MockMaliciousERC1271Gateway(false);
+        MockMaliciousERC1271Gateway dirtyGw = new MockMaliciousERC1271Gateway(true);
+
+        bytes32 idBomb = desta.registerDevice(0x03, 8, false, abi.encodePacked(address(bombGw)), bytes32("bomb"), address(this));
+        bytes32 h0Bomb = _genesisHead(idBomb);
+        IDESTA.EpochAttestation memory attBomb = _buildAtt(idBomb, 1, h0Bomb, keccak256("r"), keccak256("b"), 0, 0, 0x00, bytes32(0));
+        vm.expectRevert(abi.encodeWithSelector(IDESTA.InvalidSignature.selector, idBomb, uint8(0x03)));
+        desta.anchorEpoch(attBomb, h0Bomb, hex"01", "");
+
+        bytes32 idDirty = desta.registerDevice(0x03, 8, false, abi.encodePacked(address(dirtyGw)), bytes32("dirty"), address(this));
+        bytes32 h0Dirty = _genesisHead(idDirty);
+        IDESTA.EpochAttestation memory attDirty = _buildAtt(idDirty, 1, h0Dirty, keccak256("r"), keccak256("b"), 0, 0, 0x00, bytes32(0));
+        vm.expectRevert(abi.encodeWithSelector(IDESTA.InvalidSignature.selector, idDirty, uint8(0x03)));
+        desta.anchorEpoch(attDirty, h0Dirty, hex"01", "");
+    }
+
+    function test_O1LineageSlash_Depth64_And_PullFallbackWhenHookOOG() public {
+        MockOOGStakingVault oogVault = new MockOOGStakingVault(address(desta));
+        uint256 curPk = 0x8000;
+        bytes32 rootId = _registerR1(curPk, 8, false, bytes32("d64-root"), address(oogVault));
+        oogVault.postBond{value: 3 ether}(rootId);
+
+        bytes32 curId = rootId;
+        bytes32 midId;
+        for (uint256 hop = 1; hop <= 64; ++hop) {
+            uint256 nextPk = curPk + 1;
+            curId = _rotateR1ToR1(curId, curPk, nextPk, bytes32(hop));
+            if (hop == 32) midId = curId;
+            curPk = nextPk;
+        }
+
+        bytes32 h0 = _genesisHead(rootId);
+        IDESTA.EpochAttestation memory attA = _buildAtt(rootId, 1, h0, keccak256("a"), keccak256("b"), 0, 0, 0x00, bytes32(0));
+        IDESTA.EpochAttestation memory attB = _buildAtt(curId,  1, h0, keccak256("a"), keccak256("b"), 0, 0, 0x00, bytes32(0));
+
+        address challenger = address(0xC0DE);
+        uint256 balBefore = challenger.balance;
+        vm.prank(challenger);
+        vm.expectEmit(true, true, false, false, address(desta));
+        emit IDESTA.SlashHookFailed(rootId, address(oogVault));
+        desta.challengeEquivocation(
+            attA, _signP256(0x8000, _attDigest(attA), false),
+            attB, _signP256(curPk,  _attDigest(attB), false)
+        );
+
+        assertTrue(desta.isLineageSlashed(rootId));
+        assertTrue(desta.isLineageSlashed(midId));
+        assertTrue(desta.isLineageSlashed(curId));
+        assertTrue((desta.getDeviceState(midId).cfg & 0x08) != 0);
+        assertEq(desta.getDeviceState(curId).cfg & 0x02, 0);
+        assertEq(desta.slashedBy(curId), challenger);
+
+        oogVault.claimSlashedBond(rootId);
+        assertEq(challenger.balance - balBefore, 3 ether);
+    }
+
+    function test_EASResolver_MinWindow_RevokedTip_BatchCatchup_And_AttesterAuth() public {
+        DESTAEASResolver strict = new DESTAEASResolver(desta, address(this), 9500, 1, 4, 8, address(0));
+        bytes32 devId = _registerR1(0x9001, 8, false, bytes32("strict-eas"), address(this));
+        bytes32 prev = _genesisHead(devId);
+
+        IDESTA.EpochAttestation memory e1 = _buildAtt(devId, 1, prev, keccak256("r1"), keccak256("b1"), 26, 1, 0x00, bytes32(0));
+        desta.anchorEpoch(e1, prev, _signP256(0x9001, _attDigest(e1), false), "");
+        prev = e1.stateHead;
+
+        assertFalse(strict.onAttest(_easAtt(abi.encodePacked(uint8(0x02), abi.encode(devId))), 0));
+
+        vm.expectRevert(abi.encodeWithSelector(DESTAEASResolver.WindowCompliant.selector, devId, uint40(0), uint40(1)));
+        strict.settleFailedWindow(devId);
+
+        for (uint64 ep = 2; ep <= 4; ++ep) {
+            IDESTA.EpochAttestation memory e = _buildAtt(devId, ep, prev, keccak256(abi.encode("r", ep)), keccak256(abi.encode("b", ep)), 0, 0, 0x00, bytes32(0));
+            desta.anchorEpoch(e, prev, _signP256(0x9001, _attDigest(e), false), "");
+            prev = e.stateHead;
+        }
+
+        Attestation memory hijack = _easAtt(abi.encodePacked(uint8(0x02), abi.encode(devId)));
+        hijack.attester = address(0xBAD);
+        assertFalse(strict.onAttest(hijack, 0));
+
+        assertTrue(strict.onAttest(_easAtt(abi.encodePacked(uint8(0x02), abi.encode(devId))), 0));
+
+        IDESTA.EpochAttestation[] memory atts = new IDESTA.EpochAttestation[](10);
+        bytes[] memory sigs = new bytes[](10);
+        bytes[] memory auxs = new bytes[](10);
+        bytes32 batchInit = prev;
+        for (uint256 i; i < 10; ++i) {
+            atts[i] = _buildAtt(devId, uint64(5 + i), prev, keccak256(abi.encode("br", i)), keccak256(abi.encode("bb", i)), 0, 0, 0x00, bytes32(0));
+            sigs[i] = _signP256(0x9001, _attDigest(atts[i]), false);
+            auxs[i] = "";
+            prev = atts[i].stateHead;
+        }
+        desta.anchorEpochBatch(atts, batchInit, sigs, auxs);
+        vm.expectRevert(abi.encodeWithSelector(DESTAEASResolver.WindowCompliant.selector, devId, uint40(4), uint40(14)));
+        strict.settleFailedWindow(devId);
+        assertTrue(strict.onAttest(_easAtt(abi.encodePacked(uint8(0x02), abi.encode(devId))), 0));
+
+        IDESTA.EpochAttestation memory e15 = _buildAtt(devId, 15, prev, keccak256("r15"), keccak256("b15"), 0, 0, 0x00, bytes32(0));
+        desta.anchorEpoch(e15, prev, _signP256(0x9001, _attDigest(e15), false), "");
+        desta.revokeDevice(devId, 0x01, "");
+        assertTrue(strict.onAttest(_easAtt(abi.encodePacked(uint8(0x02), abi.encode(devId))), 0));
+    }
+
     function testFuzz_PackedStateBitfieldsRoundtrip(
         uint16 g1Raw,
         uint16 x1Raw,
@@ -1035,5 +1224,211 @@ contract DESTATest is Test {
         gwPk1 = ks[0];
         gwPk2 = ks[1];
         gwPk3 = ks[2];
+    }
+}
+
+/// @notice Stateful invariant handler exercising interleaved anchoring, batching, rotation, revocation, slashing, and EAS settlement.
+contract DESTAHandler {
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    uint256 internal constant R1_N =
+        0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551;
+    uint256 internal constant R1_HALF_N =
+        0x7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8;
+
+    DESTA public immutable desta;
+    DESTAEASResolver public immutable resolver;
+
+    bytes32 public rootId;
+    bytes32 public curId;
+    uint256 public curPk;
+    bytes32 public lastHead;
+    uint64  public ghostEpoch;
+    uint48  public ghostGaps;
+    uint40  public ghostExcur;
+    bool    public ghostRevoked;
+    bool    public ghostSlashed;
+    uint256 public rotations;
+    bytes32[] internal _lineage;
+
+    constructor(DESTA _desta) {
+        desta = _desta;
+        resolver = new DESTAEASResolver(_desta, address(this), 9500, 3, 2, 10, address(this));
+        curPk = 0x7001;
+        (uint256 qx, uint256 qy) = vm.publicKeyP256(curPk);
+        rootId = _desta.registerDevice(0x02, 8, false, abi.encodePacked(qx, qy), bytes32("inv-root"), address(this));
+        curId = rootId;
+        lastHead = keccak256(abi.encodePacked("DESTA_V1", block.chainid, address(_desta), rootId));
+        _lineage.push(rootId);
+    }
+
+    function lineageLength() external view returns (uint256) {
+        return _lineage.length;
+    }
+
+    function lineageAt(uint256 idx) external view returns (bytes32) {
+        return _lineage[idx];
+    }
+
+    function actAnchor(uint16 rawGap, uint16 rawExcur) external {
+        if (ghostRevoked || ghostSlashed) return;
+        uint32 g = uint32(rawGap) % 257;
+        uint32 x = uint32(rawExcur) % (256 - g + 1);
+        IDESTA.EpochAttestation memory att = _mkAtt(curId, ghostEpoch + 1, lastHead, g, x);
+        desta.anchorEpoch(att, lastHead, _sign(curPk, att), "");
+        lastHead = att.stateHead;
+        ghostEpoch += 1;
+        ghostGaps += g;
+        ghostExcur += x;
+    }
+
+    function actAnchorBatch(uint8 rawM, bool zeroDefect) external {
+        if (ghostRevoked || ghostSlashed) return;
+        uint256 m = (uint256(rawM) % 4) + 1;
+        IDESTA.EpochAttestation[] memory atts = new IDESTA.EpochAttestation[](m);
+        bytes[] memory sigs = new bytes[](m);
+        bytes[] memory auxs = new bytes[](m);
+        bytes32 initHead = lastHead;
+        bytes32 prev = lastHead;
+        for (uint256 i; i < m; ++i) {
+            uint32 g = zeroDefect ? 0 : uint32((i + 1) % 5);
+            uint32 x = zeroDefect ? 0 : uint32(i % 2);
+            atts[i] = _mkAtt(curId, ghostEpoch + uint64(i + 1), prev, g, x);
+            sigs[i] = _sign(curPk, atts[i]);
+            auxs[i] = "";
+            prev = atts[i].stateHead;
+            ghostGaps += g;
+            ghostExcur += x;
+        }
+        desta.anchorEpochBatch(atts, initHead, sigs, auxs);
+        lastHead = prev;
+        ghostEpoch += uint64(m);
+    }
+
+    function actRotate() external {
+        if (ghostRevoked || ghostSlashed || rotations >= 64) return;
+        uint256 nextPk = curPk + 1;
+        (uint256 qx, uint256 qy) = vm.publicKeyP256(nextPk);
+        bytes memory newPkEnc = abi.encodePacked(qx, qy);
+        bytes32 newSalt = bytes32(rotations + 1);
+        bytes32 expNewId = keccak256(
+            abi.encodePacked("DESTA_DEV_V1", block.chainid, address(desta), uint8(0x02), keccak256(newPkEnc), newSalt)
+        );
+        bytes32 rotDig = keccak256(
+            abi.encodePacked(
+                "\x19\x01",
+                desta.domainSeparator(),
+                keccak256(abi.encode(desta.KEY_ROTATION_TYPEHASH(), curId, expNewId, ghostEpoch))
+            )
+        );
+        bytes memory dualSig = abi.encode(_signDigest(curPk, rotDig), _signDigest(nextPk, rotDig));
+        curId = desta.rotateDeviceKey(curId, 0x02, false, newPkEnc, newSalt, dualSig);
+        curPk = nextPk;
+        rotations += 1;
+        _lineage.push(curId);
+    }
+
+    function actRevoke() external {
+        if (ghostRevoked || ghostSlashed) return;
+        desta.revokeDevice(curId, 0x01, "");
+        ghostRevoked = true;
+    }
+
+    function actEquivocate() external {
+        if (ghostSlashed) return;
+        IDESTA.EpochAttestation memory a = _mkAtt(curId, ghostEpoch + 1, lastHead, 0, 0);
+        IDESTA.EpochAttestation memory b = _mkAtt(curId, ghostEpoch + 1, lastHead, 1, 0);
+        desta.challengeEquivocation(a, _sign(curPk, a), b, _sign(curPk, b));
+        ghostSlashed = true;
+    }
+
+    function actMintSLA() external {
+        Attestation memory a;
+        a.attester = address(this);
+        a.data = abi.encodePacked(uint8(0x02), abi.encode(curId));
+        bool ok = resolver.onAttest(a, 0);
+        if (ok) {
+            require(!ghostSlashed, "slashed device minted SLA");
+        }
+    }
+
+    function actSettleFailed() external {
+        try resolver.settleFailedWindow(curId) {} catch {}
+    }
+
+    function _mkAtt(bytes32 devId, uint64 ep, bytes32 prev, uint32 g, uint32 x)
+        internal
+        pure
+        returns (IDESTA.EpochAttestation memory att)
+    {
+        bytes32 mr = keccak256(abi.encode("mr", ep, g, x));
+        bytes32 bm = keccak256(abi.encode("bm", ep, g));
+        bytes32 h = keccak256(abi.encodePacked(prev, ep, mr, bm, x));
+        att = IDESTA.EpochAttestation(devId, ep, h, mr, bm, g, x, 0x00, bytes32(0));
+    }
+
+    function _sign(uint256 pk, IDESTA.EpochAttestation memory att) internal view returns (bytes memory) {
+        bytes32 sh = keccak256(
+            abi.encode(
+                desta.EPOCH_ATTESTATION_TYPEHASH(),
+                att.deviceId, att.epoch, att.stateHead, att.merkleRoot,
+                att.bitmaskHash, att.gapCount, att.excursionCount, att.daMode, att.daCommitment
+            )
+        );
+        return _signDigest(pk, keccak256(abi.encodePacked("\x19\x01", desta.domainSeparator(), sh)));
+    }
+
+    function _signDigest(uint256 pk, bytes32 digest) internal pure returns (bytes memory) {
+        (bytes32 r, bytes32 s) = vm.signP256(pk, digest);
+        uint256 sNum = uint256(s);
+        if (sNum > R1_HALF_N) s = bytes32(R1_N - sNum);
+        return abi.encodePacked(r, s);
+    }
+}
+
+/// @title DESTAInvariantTest â€” Stateful Foundry Invariant Suite
+contract DESTAInvariantTest is Test {
+    DESTA internal desta;
+    DESTAHandler internal handler;
+
+    function setUp() public {
+        desta = new DESTA();
+        handler = new DESTAHandler(desta);
+        targetContract(address(handler));
+    }
+
+    function invariant_StateMatchesGhostAndCheckpointBounds() public view {
+        IDESTA.PackedState memory s = desta.getDeviceState(handler.curId());
+        assertEq(s.epoch, handler.ghostEpoch());
+        assertEq(s.cumulativeGaps, handler.ghostGaps());
+        assertEq(s.cumulativeExcursions, handler.ghostExcur());
+        assertEq(s.head96, bytes12(handler.lastHead()));
+
+        (uint40 cpEp, uint48 cpGaps, uint40 cpExcur, ) = handler.resolver().lastCkpt(handler.rootId());
+        assertLe(cpEp, s.epoch);
+        assertLe(cpGaps, s.cumulativeGaps);
+        assertLe(cpExcur, s.cumulativeExcursions);
+    }
+
+    function invariant_LineageRootAndSlashingPropagation() public view {
+        uint256 len = handler.lineageLength();
+        bytes32 rootId = handler.rootId();
+        bool slashed = handler.ghostSlashed();
+        bool revoked = handler.ghostRevoked();
+
+        for (uint256 i; i < len; ++i) {
+            bytes32 id = handler.lineageAt(i);
+            assertEq(desta.rootOf(id), rootId);
+            IDESTA.PackedState memory st = desta.getDeviceState(id);
+            assertEq(desta.isLineageSlashed(id), slashed);
+            if (slashed) {
+                assertTrue((st.cfg & 0x08) != 0);
+                assertEq(st.cfg & 0x02, 0);
+            } else if (i + 1 < len) {
+                assertEq(st.cfg & 0x02, 0);
+                assertTrue((st.cfg & 0x04) != 0);
+            } else {
+                assertEq((st.cfg & 0x02) != 0, !revoked);
+            }
+        }
     }
 }
