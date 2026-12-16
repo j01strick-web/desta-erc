@@ -75,6 +75,9 @@ contract DESTA is IDESTA {
     mapping(bytes32 => bytes32) internal _rootOf;         // O(1) canonical genesis lineage root
     mapping(bytes32 => bytes32) internal _predecessor;    // newId => oldId
     mapping(bytes32 => bytes32) internal _successor;      // oldId => newId
+    mapping(bytes32 => bytes32) internal _activeTip;      // rootId => active tip deviceId (0 => rootId)
+    mapping(bytes32 => address) internal _relayer;        // rootId => authorized late-bound DA 0x03 relayer
+    mapping(bytes32 => address) internal _slashedBy;      // rootId => winning fraud-proof challenger
     mapping(bytes32 => bool)    internal _registeredKeys; // keccak256(alg || pkEncoded) uniqueness guard
 
     constructor() {
@@ -152,7 +155,7 @@ contract DESTA is IDESTA {
         );
         if (recomputedHead != att.stateHead) revert InvalidStateHead(recomputedHead, att.stateHead);
 
-        bytes32 resolvedDa = _resolveDA(att.daMode, att.daCommitment, daAux);
+        bytes32 resolvedDa = _resolveDA(deviceId, expectedEpoch, att.daMode, att.daCommitment, daAux);
 
         bytes32 digest = _hashTypedData(_structHash(att));
         if (!_verifySig(deviceId, cfg, digest, sig)) {
@@ -237,7 +240,7 @@ contract DESTA is IDESTA {
                 revert InvalidStateHead(recomputedHead, att.stateHead);
             }
 
-            bytes32 resolvedDa = _resolveDA(att.daMode, att.daCommitment, daAuxs[i]);
+            bytes32 resolvedDa = _resolveDA(deviceId, curEpoch, att.daMode, att.daCommitment, daAuxs[i]);
 
             bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domSep, _structHash(att)));
             if (!_verifySig(deviceId, cfg, digest, sigs[i])) {
@@ -417,6 +420,7 @@ contract DESTA is IDESTA {
         _admin[newDeviceId]       = _admin[oldDeviceId];
         _predecessor[newDeviceId] = oldDeviceId;
         _successor[oldDeviceId]   = newDeviceId;
+        _activeTip[rootId]        = newDeviceId;
 
         _packedState[newDeviceId] = (oldPacked & ~uint256(0xFFFFFFFF)) | uint256(newCfg);
 
@@ -452,6 +456,15 @@ contract DESTA is IDESTA {
         emit DeviceRevoked(deviceId, reasonCode, finalEpoch);
     }
 
+    /// @inheritdoc IDESTA
+    function setRelayer(bytes32 deviceId, address relayer) external {
+        bytes32 rootId = _rootOf[deviceId];
+        if (rootId == bytes32(0)) revert DeviceUnknown(deviceId);
+        if (msg.sender != _admin[rootId]) revert Unauthorized();
+        _relayer[rootId] = relayer;
+        emit RelayerUpdated(rootId, relayer);
+    }
+
     // =========================================================================
     // View & Pure Audit Verifiers
     // =========================================================================
@@ -459,11 +472,18 @@ contract DESTA is IDESTA {
     /// @inheritdoc IDESTA
     function getDeviceState(bytes32 deviceId) external view returns (PackedState memory state) {
         uint256 packed = _packedState[deviceId];
+        uint32 cfg = uint32(packed);
+        if (packed != 0 && (cfg & FLAG_SLASHED) == 0) {
+            bytes32 rootId = _rootOf[deviceId];
+            if (rootId != deviceId && (uint32(_packedState[rootId]) & FLAG_SLASHED) != 0) {
+                cfg = (cfg & ~FLAG_ACTIVE) | FLAG_SLASHED;
+            }
+        }
         state.head96               = bytes12(bytes32(packed));
         state.epoch                = uint40((packed >> 120) & 0xFFFFFFFFFF);
         state.cumulativeGaps       = uint48((packed >> 72) & 0xFFFFFFFFFFFF);
         state.cumulativeExcursions = uint40((packed >> 32) & 0xFFFFFFFFFF);
-        state.cfg                  = uint32(packed);
+        state.cfg                  = cfg;
     }
 
     /// @inheritdoc IDESTA
@@ -479,6 +499,31 @@ contract DESTA is IDESTA {
     /// @inheritdoc IDESTA
     function successorOf(bytes32 deviceId) external view returns (bytes32) {
         return _successor[deviceId];
+    }
+
+    /// @inheritdoc IDESTA
+    function adminOf(bytes32 deviceId) external view returns (address) {
+        bytes32 rootId = _rootOf[deviceId];
+        return rootId == bytes32(0) ? address(0) : _admin[rootId];
+    }
+
+    /// @inheritdoc IDESTA
+    function relayerOf(bytes32 deviceId) external view returns (address) {
+        bytes32 rootId = _rootOf[deviceId];
+        return rootId == bytes32(0) ? address(0) : _relayer[rootId];
+    }
+
+    /// @inheritdoc IDESTA
+    function isLineageSlashed(bytes32 deviceId) external view returns (bool) {
+        bytes32 rootId = _rootOf[deviceId];
+        if (rootId == bytes32(0)) return false;
+        return (uint32(_packedState[rootId]) & FLAG_SLASHED) != 0;
+    }
+
+    /// @inheritdoc IDESTA
+    function slashedBy(bytes32 deviceId) external view returns (address) {
+        bytes32 rootId = _rootOf[deviceId];
+        return rootId == bytes32(0) ? address(0) : _slashedBy[rootId];
     }
 
     /// @inheritdoc IDESTA
@@ -650,10 +695,12 @@ contract DESTA is IDESTA {
     }
 
     function _resolveDA(
+        bytes32 deviceId,
+        uint64 epoch,
         uint8 daMode,
         bytes32 daCommitment,
         bytes calldata daAux
-    ) internal view returns (bytes32 resolved) {
+    ) internal returns (bytes32 resolved) {
         if (daMode == DA_NONE) {
             if (daCommitment != bytes32(0) || daAux.length != 0) {
                 revert InvalidDACommitment(daMode, bytes32(0), daCommitment);
@@ -677,6 +724,12 @@ contract DESTA is IDESTA {
             if (daAux.length != 1 && daAux.length != 5) {
                 revert InvalidDACommitment(daMode, daCommitment, bytes32(0));
             }
+            if (daCommitment == bytes32(0)) {
+                bytes32 rootId = _rootOf[deviceId];
+                address auth = _relayer[rootId];
+                if (auth == address(0)) auth = _admin[rootId];
+                if (auth == address(0) || msg.sender != auth) revert Unauthorized();
+            }
             uint8 blobIdx = uint8(daAux[0]);
             bytes32 vB = blobhash(blobIdx);
             if (vB == bytes32(0)) {
@@ -685,6 +738,8 @@ contract DESTA is IDESTA {
             if (daCommitment != bytes32(0) && vB != daCommitment) {
                 revert InvalidDACommitment(daMode, daCommitment, vB);
             }
+            uint32 blobOffset = daAux.length == 5 ? uint32(bytes4(daAux[1:5])) : 0;
+            emit BlobAttached(deviceId, epoch, vB, blobOffset);
             return vB;
         }
         revert InvalidDACommitment(daMode, daCommitment, bytes32(0));
@@ -740,10 +795,19 @@ contract DESTA is IDESTA {
         }
         if (alg == ALG_ERC1271) {
             address gw = _keyAddr[devId];
-            (bool callOk, bytes memory ret) = gw.staticcall{gas: 100_000}(
-                abi.encodeWithSelector(ERC1271_MAGIC, digest, sig)
-            );
-            return callOk && ret.length >= 32 && bytes4(abi.decode(ret, (bytes32))) == ERC1271_MAGIC;
+            bytes memory callData = abi.encodeWithSelector(ERC1271_MAGIC, digest, sig);
+            assembly ("memory-safe") {
+                mstore(0x00, 0)
+                let callOk := staticcall(100000, gw, add(callData, 0x20), mload(callData), 0x00, 0x20)
+                ok := and(
+                    callOk,
+                    and(
+                        eq(returndatasize(), 0x20),
+                        eq(mload(0x00), 0x1626ba7e00000000000000000000000000000000000000000000000000000000)
+                    )
+                )
+            }
+            return ok;
         }
         return false;
     }
@@ -809,13 +873,18 @@ contract DESTA is IDESTA {
         uint256 rootPacked = _packedState[rootId];
         if ((uint32(rootPacked) & FLAG_SLASHED) != 0) revert DeviceInactive(culpritId);
 
-        bytes32 cur = rootId;
-        while (cur != bytes32(0)) {
-            uint256 p = _packedState[cur];
-            uint32 c = (uint32(p) & ~FLAG_ACTIVE) | FLAG_SLASHED;
-            _packedState[cur] = (p & ~uint256(0xFFFFFFFF)) | uint256(c);
-            cur = _successor[cur];
+        // O(1) lineage freeze: mark root (canonical lineage flag) and current active tip (if rotated).
+        uint32 slashedRootCfg = (uint32(rootPacked) & ~FLAG_ACTIVE) | FLAG_SLASHED;
+        _packedState[rootId] = (rootPacked & ~uint256(0xFFFFFFFF)) | uint256(slashedRootCfg);
+
+        bytes32 tip = _activeTip[rootId];
+        if (tip != bytes32(0) && tip != rootId) {
+            uint256 tipPacked = _packedState[tip];
+            uint32 slashedTipCfg = (uint32(tipPacked) & ~FLAG_ACTIVE) | FLAG_SLASHED;
+            _packedState[tip] = (tipPacked & ~uint256(0xFFFFFFFF)) | uint256(slashedTipCfg);
         }
+
+        _slashedBy[rootId] = msg.sender;
 
         emit DeviceSlashed(rootId, culpritId, epoch, fraudType, msg.sender);
 
@@ -831,7 +900,9 @@ contract DESTA is IDESTA {
                     msg.sender
                 )
             );
-            hookOk;
+            if (!hookOk) {
+                emit SlashHookFailed(rootId, adm);
+            }
         }
     }
 }

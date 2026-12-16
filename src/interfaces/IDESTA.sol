@@ -93,6 +93,17 @@ interface IDESTA {
         bytes32 resolvedDaPtr
     );
 
+    event BlobAttached(
+        bytes32 indexed deviceId,
+        uint64 indexed epoch,
+        bytes32 indexed versionedHash,
+        uint32 blobOffset
+    );
+
+    event RelayerUpdated(bytes32 indexed rootId, address indexed relayer);
+
+    event SlashHookFailed(bytes32 indexed rootId, address indexed hook);
+
     event DeviceKeyRotated(
         bytes32 indexed rootId,
         bytes32 indexed oldId,
@@ -172,6 +183,8 @@ interface IDESTA {
         bytes calldata selfSig
     ) external;
 
+    function setRelayer(bytes32 deviceId, address relayer) external;
+
     // =========================================================================
     // O(1) State, Lineage & O(log N) Merkle Audit View Verifiers
     // =========================================================================
@@ -183,6 +196,14 @@ interface IDESTA {
     function predecessorOf(bytes32 deviceId) external view returns (bytes32);
 
     function successorOf(bytes32 deviceId) external view returns (bytes32);
+
+    function adminOf(bytes32 deviceId) external view returns (address);
+
+    function relayerOf(bytes32 deviceId) external view returns (address);
+
+    function isLineageSlashed(bytes32 deviceId) external view returns (bool);
+
+    function slashedBy(bytes32 deviceId) external view returns (address);
 
     function isKeyRegistered(uint8 alg, bytes calldata pkEncoded) external view returns (bool);
 

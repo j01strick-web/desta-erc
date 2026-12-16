@@ -28,13 +28,16 @@ contract DESTAEASResolver {
     }
 
     uint32 internal constant FLAG_ACTIVE  = 0x02;
+    uint32 internal constant FLAG_ROTATED = 0x04;
     uint32 internal constant FLAG_SLASHED = 0x08;
 
     IDESTA  public immutable desta;
     address public immutable eas;
     uint256 public immutable minAvailBps;
     uint40  public immutable maxWindowExcursions;
+    uint64  public immutable minWindowEpochs;
     uint64  public immutable maxWindowEpochs;
+    address public immutable authorizedAttester;
 
     mapping(bytes32 => Checkpoint) public lastCkpt;
 
@@ -68,16 +71,26 @@ contract DESTAEASResolver {
         address _eas,
         uint256 _minAvailBps,
         uint40 _maxWindowExcursions,
-        uint64 _maxWindowEpochs
+        uint64 _minWindowEpochs,
+        uint64 _maxWindowEpochs,
+        address _authorizedAttester
     ) {
-        if (address(_desta) == address(0) || _eas == address(0) || _minAvailBps > 10_000) {
+        if (
+            address(_desta) == address(0) ||
+            _eas == address(0) ||
+            _minAvailBps > 10_000 ||
+            _minWindowEpochs == 0 ||
+            (_maxWindowEpochs != 0 && _minWindowEpochs > _maxWindowEpochs)
+        ) {
             revert InvalidConfig();
         }
         desta               = _desta;
         eas                 = _eas;
         minAvailBps         = _minAvailBps;
         maxWindowExcursions = _maxWindowExcursions;
+        minWindowEpochs     = _minWindowEpochs;
         maxWindowEpochs     = _maxWindowEpochs;
+        authorizedAttester  = _authorizedAttester;
     }
 
     function isPayable() external pure returns (bool) {
@@ -117,18 +130,28 @@ contract DESTAEASResolver {
             bytes32 rootId = desta.rootOf(devId);
             if (rootId == bytes32(0)) return false;
 
+            address reqAttester = authorizedAttester == address(0)
+                ? desta.adminOf(rootId)
+                : authorizedAttester;
+            if (reqAttester == address(0) || a.attester != reqAttester) return false;
+
             IDESTA.PackedState memory s = desta.getDeviceState(devId);
-            if ((s.cfg & (FLAG_ACTIVE | FLAG_SLASHED)) != FLAG_ACTIVE) return false;
+            if ((s.cfg & (FLAG_ROTATED | FLAG_SLASHED)) != 0) return false;
 
             Checkpoint memory cp = lastCkpt[rootId];
             if (s.epoch <= cp.epoch) return false;
 
             uint64 dEpochs = uint64(s.epoch - cp.epoch);
-            if (maxWindowEpochs != 0 && dEpochs > maxWindowEpochs) return false;
+            bool isActive = (s.cfg & FLAG_ACTIVE) != 0;
+            if (isActive && dEpochs < minWindowEpochs) return false;
 
             if (s.cumulativeGaps < cp.gaps || s.cumulativeExcursions < cp.excursions) return false;
             uint48 dGap   = s.cumulativeGaps - cp.gaps;
             uint40 dExcur = s.cumulativeExcursions - cp.excursions;
+
+            if (maxWindowEpochs != 0 && dEpochs > maxWindowEpochs && (dGap != 0 || dExcur != 0)) {
+                return false;
+            }
 
             uint256 win   = uint256(1) << ((s.cfg >> 8) & 0x1F);
             uint256 total = uint256(dEpochs) * win;
@@ -154,7 +177,7 @@ contract DESTAEASResolver {
         if (msg.sender != eas) revert OnlyEAS();
         if (a.data.length < 33) return false;
         bytes32 devId = abi.decode(a.data[1:33], (bytes32));
-        return (desta.getDeviceState(devId).cfg & FLAG_SLASHED) != 0;
+        return desta.isLineageSlashed(devId);
     }
 
     function settleFailedWindow(bytes32 devId)
@@ -163,7 +186,7 @@ contract DESTAEASResolver {
     {
         bytes32 rootId = desta.rootOf(devId);
         IDESTA.PackedState memory s = desta.getDeviceState(devId);
-        if (rootId == bytes32(0) || (s.cfg & (FLAG_ACTIVE | FLAG_SLASHED)) != FLAG_ACTIVE) {
+        if (rootId == bytes32(0) || (s.cfg & (FLAG_ROTATED | FLAG_SLASHED)) != 0) {
             revert DeviceNotActive(devId);
         }
 
@@ -171,14 +194,16 @@ contract DESTAEASResolver {
         if (s.epoch <= cp.epoch) revert NoPendingEpochs(rootId, s.epoch);
 
         uint64 dEpochs = uint64(s.epoch - cp.epoch);
+        bool isActive  = (s.cfg & FLAG_ACTIVE) != 0;
         uint48 dGap    = s.cumulativeGaps - cp.gaps;
         uint40 dExcur  = s.cumulativeExcursions - cp.excursions;
         uint256 win    = uint256(1) << ((s.cfg >> 8) & 0x1F);
         uint256 total  = uint256(dEpochs) * win;
 
-        bool availBreach  = uint256(dGap) > total || (total - uint256(dGap)) * 10_000 < total * minAvailBps;
+        bool availBreach  = (!isActive || dEpochs >= minWindowEpochs)
+            && (uint256(dGap) > total || (total - uint256(dGap)) * 10_000 < total * minAvailBps);
         bool excurBreach  = dExcur > maxWindowExcursions;
-        bool windowBreach = maxWindowEpochs != 0 && dEpochs > maxWindowEpochs;
+        bool windowBreach = maxWindowEpochs != 0 && dEpochs > maxWindowEpochs && (dGap != 0 || dExcur != 0);
 
         if (!availBreach && !excurBreach && !windowBreach) {
             revert WindowCompliant(rootId, cp.epoch, s.epoch);

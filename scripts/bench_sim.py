@@ -572,6 +572,11 @@ class RegimeConfig:
 @dataclass
 class RegimeSummary:
     regime: str
+    alpha: float
+    beta: float
+    p_good: float
+    p_bad: float
+    brownout_prob: float
     epochs: int
     window_size: int
     total_slots: int
@@ -581,6 +586,11 @@ class RegimeSummary:
     epochs_with_gap: int
     brownout_epochs: int
     max_single_epoch_gaps: int
+    max_partition_backlog_epochs: int
+    p99_partition_backlog_epochs: int
+    amortized_batch_gas_per_epoch: float
+    sla_window_pass_tau_avail_pct: float
+    sla_window_pass_tau_eff_pct: float
     crypto_trial_window: int
     honest_epochs_anchored: int
     a1_culling_detected: int
@@ -631,6 +641,40 @@ def simulate_regime(
     total_gaps = int(ep_gaps.sum())
     loss_pct = (total_gaps / total_slots) * 100.0
     avail_pct = 100.0 - loss_pct
+
+    # Partition backlog queue depths & amortized anchorEpochBatch L1 gas (Table II linear fit: 31,400 + 19,180 * m)
+    offline_ep = (ep_gaps >= (WINDOW_SIZE // 4)) | bo_mask
+    batches: List[int] = []
+    q = 0
+    for is_off in offline_ep:
+        if is_off:
+            q += 1
+        else:
+            batches.append(q + 1)
+            q = 0
+    if q > 0:
+        batches.append(q)
+    batches_arr = np.array(batches, dtype=np.int64)
+    max_backlog = int(batches_arr.max())
+    p99_backlog = int(np.percentile(batches_arr, 99))
+    total_gas = 0.0
+    for m_run in batches:
+        rem = m_run
+        while rem > 0:
+            chunk = min(64, rem)
+            total_gas += 50_580.0 if chunk == 1 else (31_400.0 + 19_180.0 * chunk)
+            rem -= chunk
+    amortized_gas = total_gas / EPOCHS_PER_REGIME
+
+    # 100-epoch SLA window pass rates (tau_avail Eq. 15 vs. wall-clock tau_eff Eq. 21 under brownout time dilution)
+    win_ep = 100
+    n_wins = EPOCHS_PER_REGIME // win_ep
+    win_gaps = ep_gaps[: n_wins * win_ep].reshape(n_wins, win_ep).sum(axis=1)
+    win_bos  = bo_mask[: n_wins * win_ep].reshape(n_wins, win_ep).sum(axis=1)
+    tau_avail = 1.0 - (win_gaps / (win_ep * WINDOW_SIZE))
+    tau_eff = ((win_ep * WINDOW_SIZE) - win_gaps) / ((win_ep + win_bos) * WINDOW_SIZE)
+    sla_pass_avail = float((tau_avail >= 0.95).mean() * 100.0)
+    sla_pass_eff   = float((tau_eff   >= 0.95).mean() * 100.0)
 
     n_trial = 1 << CRYPTO_TRIAL_D
     verifier = DESTAVerifierAutomaton(
@@ -755,6 +799,11 @@ def simulate_regime(
 
     return RegimeSummary(
         regime=cfg.name,
+        alpha=cfg.alpha,
+        beta=cfg.beta,
+        p_good=cfg.p_good,
+        p_bad=cfg.p_bad,
+        brownout_prob=cfg.brownout_prob,
         epochs=EPOCHS_PER_REGIME,
         window_size=WINDOW_SIZE,
         total_slots=total_slots,
@@ -764,6 +813,11 @@ def simulate_regime(
         epochs_with_gap=int((ep_gaps > 0).sum()),
         brownout_epochs=int(bo_mask.sum()),
         max_single_epoch_gaps=int(ep_gaps.max()),
+        max_partition_backlog_epochs=max_backlog,
+        p99_partition_backlog_epochs=p99_backlog,
+        amortized_batch_gas_per_epoch=round(amortized_gas, 1),
+        sla_window_pass_tau_avail_pct=round(sla_pass_avail, 2),
+        sla_window_pass_tau_eff_pct=round(sla_pass_eff, 2),
         crypto_trial_window=n_trial,
         honest_epochs_anchored=honest_anchored,
         a1_culling_detected=a1_detected,
