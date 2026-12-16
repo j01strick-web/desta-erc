@@ -39,8 +39,8 @@ _RC_TUPLE = (
     0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
     0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
     0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
-    0x000000008000808B, 0x000000000000008B, 0x0000000000008089, 0x0000000000008003,
-    0x0000000000008002, 0x0000000000000080, 0x000000000000800A, 0x800000008000000A,
+    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
     0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
 )
 _RC_NP = np.array(_RC_TUPLE, dtype=np.uint64)
@@ -130,6 +130,12 @@ def keccak256_batch_single_block(msgs: np.ndarray) -> np.ndarray:
         state[0] ^= rc
 
     return state[:4].T.copy().view(np.uint8).reshape(batch_sz, 32)
+
+
+# Verify exact Ethereum Keccak-256 (scalar + vectorized) parity on import
+assert keccak256(b"").hex() == "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+assert keccak256(b"\xb0").hex() == "7309e659d3b54b90dd276da6f341ea74b95ec755e381715e7140b0cef2f8d99f"
+assert keccak256_batch_single_block(np.array([[0xB0]], dtype=np.uint8))[0].tobytes() == keccak256(b"\xb0")
 
 
 # =============================================================================
@@ -642,7 +648,7 @@ def simulate_regime(
     loss_pct = (total_gaps / total_slots) * 100.0
     avail_pct = 100.0 - loss_pct
 
-    # Partition backlog queue depths & amortized anchorEpochBatch L1 gas (Table II linear fit: 31,400 + 19,180 * m)
+    # Partition backlog queue depths & amortized anchorEpochBatch L1 gas (Table II linear fit: 31,816 + 19,788.6 * m)
     offline_ep = (ep_gaps >= (WINDOW_SIZE // 4)) | bo_mask
     batches: List[int] = []
     q = 0
@@ -662,7 +668,7 @@ def simulate_regime(
         rem = m_run
         while rem > 0:
             chunk = min(64, rem)
-            total_gas += 50_580.0 if chunk == 1 else (31_400.0 + 19_180.0 * chunk)
+            total_gas += 50_627.0 if chunk == 1 else (31_816.0 + 19_788.6 * chunk)
             rem -= chunk
     amortized_gas = total_gas / EPOCHS_PER_REGIME
 
@@ -838,8 +844,8 @@ USABLE_BLOB_BYTES = 126_976.0     # 4,096 BLS12-381 field elements * 31 usable p
 
 def da_tier_costs(
     payload_bytes: List[int],
-    base_cid_gas: float = 50_580.0,
-    base_blob_exec_gas: float = 50_407.0,
+    base_cid_gas: float = 50_627.0,
+    base_blob_exec_gas: float = 59_346.0,
 ) -> Dict[int, Dict[str, float]]:
     # Exact measured test_Bench_03 calldata split (516 B total -> EIP-7623 floor 34,230)
     base_nz = 269.0
@@ -875,8 +881,8 @@ def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description="DESTA 30k-epoch channel & cryptographic benchmark")
-    parser.add_argument("--base-cid-gas", type=float, default=50_580.0)
-    parser.add_argument("--base-blob-exec-gas", type=float, default=50_407.0)
+    parser.add_argument("--base-cid-gas", type=float, default=50_627.0)
+    parser.add_argument("--base-blob-exec-gas", type=float, default=59_346.0)
     parser.add_argument("--trials-per-regime", type=int, default=TRIALS_PER_REGIME)
     parser.add_argument("--out", type=str, default="")
     args = parser.parse_args()
